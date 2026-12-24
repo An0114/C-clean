@@ -91,6 +91,90 @@ fn execute_items_blocked_by_l3() {
 }
 
 #[test]
+fn execute_items_blocked_by_onedrive_l3() {
+    let (_dir, conn, sid) = setup();
+    // issue #52：OneDrive Known Folder 重定向下的文档同样命中内置 L3。
+    let id = insert_item(
+        &conn,
+        sid,
+        r"C:\Users\alice\OneDrive - Contoso\Documents\tax.pdf",
+    );
+
+    let summary = execute_items(&[id], &conn, &[], |_id, _task_id| Box::new(FsDeleter));
+    assert_eq!(summary.deleted_count, 0);
+    assert_eq!(summary.failed_count, 1);
+    let err = summary.results[0].error.as_deref().unwrap();
+    assert!(err.contains("L3PersonalDir"), "error = {err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn execute_items_blocks_junction_to_onedrive_personal_dir() {
+    let (dir, conn, sid) = setup();
+    let target = dir.path().join("OneDrive - Contoso").join("Documents");
+    std::fs::create_dir_all(&target).unwrap();
+    let secret = target.join("secret.docx");
+    std::fs::write(&secret, b"secret").unwrap();
+    let link = dir.path().join("jlink");
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("mklink /J");
+    assert!(
+        out.status.success(),
+        "mklink 输出: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let link_file = link.join("secret.docx").to_string_lossy().to_string();
+    let id = insert_item(&conn, sid, &link_file);
+    let summary = execute_items(&[id], &conn, &[], |_id, _task_id| Box::new(FsDeleter));
+    assert_eq!(summary.deleted_count, 0);
+    assert_eq!(summary.failed_count, 1);
+    assert!(secret.exists(), "个人文件不得被删除");
+    let err = summary.results[0].error.as_deref().unwrap();
+    assert!(
+        err.contains("L3PersonalDir"),
+        "junction 解析后的真实路径应命中个人目录: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn execute_items_blocks_83_short_name_onedrive_path() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let (dir, conn, sid) = setup();
+    let target = dir.path().join("OneDrive - Contoso").join("Documents");
+    std::fs::create_dir_all(&target).unwrap();
+    let secret = target.join("secret.docx");
+    std::fs::write(&secret, b"secret").unwrap();
+
+    let long = secret.to_string_lossy().to_string();
+    let wide: Vec<u16> = long.encode_utf16().chain(std::iter::once(0)).collect();
+    let needed = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), None) };
+    assert!(needed > 0, "GetShortPathNameW 失败");
+    let mut buf = vec![0u16; needed as usize + 1];
+    let written = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(buf.as_mut_slice())) };
+    assert!(written > 0, "GetShortPathNameW 写回失败");
+    let short = String::from_utf16_lossy(&buf[..written as usize]);
+
+    let id = insert_item(&conn, sid, &short);
+    let summary = execute_items(&[id], &conn, &[], |_id, _task_id| Box::new(FsDeleter));
+    assert_eq!(summary.deleted_count, 0);
+    assert_eq!(summary.failed_count, 1);
+    assert!(secret.exists(), "个人文件不得被删除");
+    let err = summary.results[0].error.as_deref().unwrap();
+    assert!(
+        err.contains("L3PersonalDir"),
+        "8.3 短路径应命中个人目录: {err} (short = {short})"
+    );
+}
+
+#[test]
 fn execute_items_skips_missing_id() {
     let (dir, conn, sid) = setup();
     let f1 = dir.path().join("x.tmp");
