@@ -57,6 +57,15 @@ const SUMMARY_FAILED = {
   bytesFreedTotal: 0,
 };
 
+/** issue #53：cleanup_dry_run 成功响应（带一次性预演凭证）。 */
+const DRY_OK = ok({
+  totalItems: 1,
+  totalBytes: 12,
+  breakdown: [{ moduleCode: "A", category: "test", bytes: 12 }],
+  blockedByL3: [],
+  dryRunToken: "tok-default",
+});
+
 /** cleanup_retry_locked：关掉 notepad、删除成功，另有 explorer 被护栏拒绝。 */
 const RETRY_RESP = {
   shutdown: {
@@ -107,6 +116,7 @@ function mockInvoke(overrides: Record<string, () => Promise<unknown>> = {}) {
   mockedInvoke.mockImplementation(((cmd: string) => {
     if (overrides[cmd]) return overrides[cmd]();
     if (cmd === "cleanup_list_pending") return Promise.resolve(pageOf(ROWS, ROWS.length));
+    if (cmd === "cleanup_dry_run") return Promise.resolve(DRY_OK);
     if (cmd === "cleanup_execute") return Promise.resolve(ok(SUMMARY_FAILED));
     if (cmd === "cleanup_retry_locked") return Promise.resolve(ok(RETRY_RESP));
     // task-057：默认偏好关闭，老用例不受影响。
@@ -125,7 +135,19 @@ async function renderLoaded() {
 /** 勾选第一行。 */
 function selectFirstRow() {
   const cb = document.querySelector("tbody input[type=checkbox]") as HTMLInputElement;
+  // ROWS 首行是 L2：勾选会弹二次确认；这里放行后清掉调用记录，
+  // 避免影响后续「清理确认 / 重试确认」对 confirm 调用次数与文案的断言。
+  const confirmMock = vi.mocked(window.confirm);
+  confirmMock.mockReturnValue(true);
   fireEvent.click(cb);
+  confirmMock.mockClear();
+  confirmMock.mockReturnValue(false);
+}
+
+/** 点「清理已选」并放行清理确认框（测试可随后重置 confirm 返回值）。 */
+function clickCleanupConfirming() {
+  vi.mocked(window.confirm).mockReturnValue(true);
+  fireEvent.click(screen.getByText("清理已选"));
 }
 
 beforeEach(() => {
@@ -151,7 +173,7 @@ describe("Items 清理失败明细（C8/C9）", () => {
   it("失败项展示路径 + 原因 + 占用进程，并出现重试按钮", async () => {
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
 
     await waitFor(() =>
       expect(screen.getByText(/清理完成：成功 0 项 \/ 失败 1 项/)).toBeInTheDocument(),
@@ -186,7 +208,7 @@ describe("Items 清理失败明细（C8/C9）", () => {
     });
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
 
     await waitFor(() => expect(screen.getByText(/失败 1 项/)).toBeInTheDocument());
     expect(screen.queryByText("关闭占用进程并重试")).toBeNull();
@@ -197,12 +219,15 @@ describe("confirm 二次确认（C10）", () => {
   it("文案含进程清单与数据丢失风险提示", async () => {
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
+    // 清掉「清理确认」的调用记录，只看重试二次确认。
+    const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockClear();
+    confirmMock.mockReturnValue(true);
     fireEvent.click(screen.getByText("关闭占用进程并重试"));
 
-    const confirmMock = vi.mocked(window.confirm);
     expect(confirmMock).toHaveBeenCalledTimes(1);
     const text = confirmMock.mock.calls[0][0] as string;
     expect(text).toContain("即将请求关闭以下进程");
@@ -215,9 +240,10 @@ describe("confirm 二次确认（C10）", () => {
   it("取消后不调用 cleanup_retry_locked", async () => {
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
+    vi.mocked(window.confirm).mockReturnValue(false);
     fireEvent.click(screen.getByText("关闭占用进程并重试"));
 
     const called = mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_retry_locked");
@@ -231,7 +257,7 @@ describe("重试结果展示（C11）", () => {
   it("确认后展示绿条与受保护进程提示", async () => {
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
     vi.mocked(window.confirm).mockReturnValue(true);
@@ -253,7 +279,7 @@ describe("重试结果展示（C11）", () => {
     mockInvoke({ cleanup_retry_locked: () => Promise.resolve(ok(MIXED_FAIL_CLOSED_RESP)) });
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
     vi.mocked(window.confirm).mockReturnValue(true);
@@ -271,19 +297,23 @@ describe("重试结果展示（C11）", () => {
 describe("三态互斥（C12）", () => {
   it("预览进行中重试按钮禁用，预览结束后恢复", async () => {
     let releaseDryRun: (v: unknown) => void = () => {};
+    let dryRunPending = false;
     mockInvoke({
-      cleanup_dry_run: () =>
-        new Promise((resolve) => {
+      cleanup_dry_run: () => {
+        if (!dryRunPending) return Promise.resolve(DRY_OK);
+        return new Promise((resolve) => {
           releaseDryRun = resolve;
-        }),
+        });
+      },
     });
 
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
     // 进入预览态（dry_run 挂起）。
+    dryRunPending = true;
     selectFirstRow();
     fireEvent.click(screen.getByText("预览可清理项"));
     await waitFor(() => expect(screen.getByText("预览中…")).toBeInTheDocument());
@@ -292,7 +322,13 @@ describe("三态互斥（C12）", () => {
 
     // 预览返回后恢复可点。
     releaseDryRun(
-      ok({ totalItems: 1, totalBytes: 12, breakdown: [], blockedByL3: [] }),
+      ok({
+        totalItems: 1,
+        totalBytes: 12,
+        breakdown: [],
+        blockedByL3: [],
+        dryRunToken: "tok-preview",
+      }),
     );
     await waitFor(() =>
       expect(screen.getByText("关闭占用进程并重试")).toBeEnabled(),
@@ -339,7 +375,7 @@ describe("已不存在 vs 已清理（G5）", () => {
 
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
 
     await waitFor(() =>
       expect(screen.getByText(/已清理 1 项，释放 12 B；1 项已不存在（未计入释放量）/)).toBeInTheDocument(),
@@ -372,7 +408,7 @@ describe("已不存在 vs 已清理（G5）", () => {
 
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
 
     await waitFor(() => expect(screen.getByText(/已清理 1 项，释放 12 B/)).toBeInTheDocument());
     expect(document.body.textContent ?? "").not.toContain("已不存在");
@@ -404,7 +440,7 @@ describe("已不存在 vs 已清理（G5）", () => {
 
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
 
     await waitFor(() => expect(screen.getByText(/1 项已不存在/)).toBeInTheDocument());
     // 没有失败项 → 不应出现「未知原因」这种假失败行，也不该出现重试按钮。
@@ -425,6 +461,7 @@ describe("清理列表分页（G2）", () => {
       sizeBytes: 1000 - i,
       moduleCode: "A",
       sessionId: 1,
+      riskLevel: "L1",
     }));
 
   it("首屏按 {page:1, pageSize:100} 请求，并展示总数与页码", async () => {
@@ -508,11 +545,13 @@ describe("重试 confirm 文案联动（task-057）", () => {
     });
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
-    fireEvent.click(screen.getByText("关闭占用进程并重试"));
     const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockClear();
+    confirmMock.mockReturnValue(true);
+    fireEvent.click(screen.getByText("关闭占用进程并重试"));
     const text = confirmMock.mock.calls[0][0] as string;
     expect(text).toContain("自动重启被关闭");
   });
@@ -523,11 +562,13 @@ describe("重试 confirm 文案联动（task-057）", () => {
     });
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
 
-    fireEvent.click(screen.getByText("关闭占用进程并重试"));
     const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockClear();
+    confirmMock.mockReturnValue(true);
+    fireEvent.click(screen.getByText("关闭占用进程并重试"));
     const text = confirmMock.mock.calls[0][0] as string;
     expect(text).not.toContain("自动重启被关闭");
   });
@@ -549,7 +590,7 @@ describe("关闭进度反馈（task-060）", () => {
 
     await renderLoaded();
     selectFirstRow();
-    fireEvent.click(screen.getByText("清理已选"));
+    clickCleanupConfirming();
     await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
     fireEvent.click(screen.getByText("关闭占用进程并重试"));
 
@@ -608,12 +649,15 @@ describe("风险徽标与全选 L1（task-064）", () => {
     const boxes = Array.from(
       document.querySelectorAll("tbody input[type=checkbox]"),
     ) as HTMLInputElement[];
-    expect(boxes.length).toBe(4);
-    // 前两行是 L1 → 勾上；后两行 L2/L3 → 不勾
+    // issue #53：L3 行不再渲染 checkbox，只剩 2 个 L1 + 1 个 L2。
+    expect(boxes.length).toBe(3);
+    // 前两行是 L1 → 勾上；第三行 L2 → 不勾
     expect(boxes[0].checked).toBe(true);
     expect(boxes[1].checked).toBe(true);
     expect(boxes[2].checked).toBe(false);
-    expect(boxes[3].checked).toBe(false);
+    // L3 行没有勾选框，也就没有任何全选路径能把它带进 selected。
+    const l3Row = screen.getByText("d.sys", { exact: false }).closest("tr") as HTMLElement;
+    expect(l3Row.querySelector("input[type=checkbox]")).toBeNull();
 
     // 已选统计：2 项，100 + 200 = 300 B
     expect(screen.getByText(/已选 2 项，共 300 B/)).toBeInTheDocument();
@@ -671,8 +715,8 @@ describe("盘筛选（task-077）", () => {
     render(<Items />);
 
     // 勾一条
-    const boxes = await screen.findAllByRole("checkbox");
-    fireEvent.click(boxes[0]);
+    await waitFor(() => expect(screen.getByText(/locked\.txt/)).toBeInTheDocument());
+    selectFirstRow();
     await waitFor(() => expect(screen.getByText(/已选 1 项/)).toBeInTheDocument());
 
     // 切盘 → 勾选清零
@@ -812,5 +856,300 @@ describe("软件列与折叠分组（task-083）", () => {
     const title = badge.getAttribute("title") ?? "";
     expect(title).toContain("删了会怎样");
     expect(title).toContain("重建方式");
+  });
+});
+
+// ===== issue #53：DryRun 预演门禁、清理确认、L2 二次确认与 L3/L0 语义 =====
+
+describe("issue #53 清理强制预演与风险门禁", () => {
+  const RISK_ROWS = [
+    {
+      id: 11,
+      path: "C:\\Temp\\l0.tmp",
+      sizeBytes: 10,
+      moduleCode: "temp",
+      sessionId: 1,
+      riskLevel: "L0",
+    },
+    {
+      id: 12,
+      path: "C:\\Temp\\l1.tmp",
+      sizeBytes: 20,
+      moduleCode: "temp",
+      sessionId: 1,
+      riskLevel: "L1",
+    },
+    {
+      id: 13,
+      path: "C:\\Temp\\l2.tmp",
+      sizeBytes: 30,
+      moduleCode: "browser",
+      sessionId: 1,
+      riskLevel: "L2",
+      impactNote: "可能丢失浏览器登录态",
+      rebuildNote: "重新登录即可恢复",
+    },
+    {
+      id: 14,
+      path: "C:\\Windows\\System32\\l3.sys",
+      sizeBytes: 40,
+      moduleCode: "system",
+      sessionId: 1,
+      riskLevel: "L3",
+    },
+  ];
+
+  /** 按路径定位行内 checkbox（只有 L1/L2 行存在）。 */
+  const rowCheckbox = (path: string) =>
+    screen.getByLabelText(`选择 ${path}`) as HTMLInputElement;
+
+  const renderRiskRows = async (overrides: Record<string, () => Promise<unknown>> = {}) => {
+    mockInvoke({
+      cleanup_list_pending: () => Promise.resolve(pageOf(RISK_ROWS, RISK_ROWS.length)),
+      ...overrides,
+    });
+    render(<Items />);
+    await waitFor(() => expect(document.querySelector("tbody tr")).toBeTruthy());
+  };
+
+  it("未预演点击「清理已选」会先自动 DryRun，并携带 token 调用 cleanup_execute", async () => {
+    await renderRiskRows();
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(true),
+    );
+
+    const dryIndex = mockedInvoke.mock.calls.findIndex(([cmd]) => cmd === "cleanup_dry_run");
+    const execIndex = mockedInvoke.mock.calls.findIndex(([cmd]) => cmd === "cleanup_execute");
+    expect(dryIndex).toBeGreaterThanOrEqual(0);
+    expect(execIndex).toBeGreaterThan(dryIndex);
+    expect(mockedInvoke.mock.calls[dryIndex][1]).toEqual({ itemIds: [12] });
+    expect(mockedInvoke.mock.calls[execIndex][1]).toEqual({
+      itemIds: [12],
+      dryRunToken: "tok-default",
+    });
+  });
+
+  it("已有有效预演时复用，不重复调用 cleanup_dry_run", async () => {
+    await renderRiskRows();
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    fireEvent.click(screen.getByText("预览可清理项"));
+    await waitFor(() => expect(screen.getByText(/涉及 1 个模块/)).toBeInTheDocument());
+
+    mockedInvoke.mockClear();
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(true),
+    );
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_dry_run")).toBe(false);
+    const execCall = mockedInvoke.mock.calls.find(([cmd]) => cmd === "cleanup_execute");
+    expect(execCall?.[1]).toEqual({ itemIds: [12], dryRunToken: "tok-default" });
+  });
+
+  it("选择变化后旧预演失效，清理前会重新 DryRun 并换用新凭证", async () => {
+    let dryCount = 0;
+    await renderRiskRows({
+      cleanup_list_pending: () => Promise.resolve(pageOf(RISK_ROWS.slice(1, 3), 2)),
+      cleanup_dry_run: () => {
+        dryCount += 1;
+        return Promise.resolve(
+          ok({
+            totalItems: dryCount === 1 ? 1 : 2,
+            totalBytes: dryCount === 1 ? 20 : 50,
+            breakdown: [{ moduleCode: "temp", category: "test", bytes: 50 }],
+            blockedByL3: [],
+            dryRunToken: `tok-${dryCount}`,
+          }),
+        );
+      },
+    });
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    fireEvent.click(screen.getByText("预览可清理项"));
+    await waitFor(() => expect(screen.getByText(/涉及 1 个模块/)).toBeInTheDocument());
+
+    // 追加勾选 L2（放行 L2 二次确认），旧预演必须立即失效。
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(rowCheckbox("C:\\Temp\\l2.tmp"));
+    expect(screen.queryByText(/涉及 1 个模块/)).toBeNull();
+
+    clickCleanupConfirming();
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(true),
+    );
+    const dryCalls = mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cleanup_dry_run");
+    expect(dryCalls.length).toBe(2);
+    expect(dryCalls[1][1]).toEqual({ itemIds: [12, 13] });
+    const execCall = mockedInvoke.mock.calls.find(([cmd]) => cmd === "cleanup_execute");
+    expect(execCall?.[1]).toEqual({ itemIds: [12, 13], dryRunToken: "tok-2" });
+  });
+
+  it("DryRun 被 2002 红线阻断时绝不调用 cleanup_execute", async () => {
+    await renderRiskRows({
+      cleanup_list_pending: () => Promise.resolve(pageOf([RISK_ROWS[1]], 1)),
+      cleanup_dry_run: () =>
+        Promise.resolve({
+          code: 2002,
+          message: "命中红线",
+          data: {
+            blockedByL3: [
+              { itemId: 12, path: "C:\\Temp\\l1.tmp", denialReason: "system_dir" },
+            ],
+          },
+        }),
+    });
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(screen.getByText(/1 项命中红线，已阻止清理/)).toBeInTheDocument(),
+    );
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
+  });
+
+  it("DryRun 成功但缺少凭证时 fail-closed，不调用 cleanup_execute", async () => {
+    await renderRiskRows({
+      cleanup_list_pending: () => Promise.resolve(pageOf([RISK_ROWS[1]], 1)),
+      cleanup_dry_run: () =>
+        Promise.resolve(
+          ok({ totalItems: 1, totalBytes: 20, breakdown: [], blockedByL3: [] }),
+        ),
+    });
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(screen.getByText(/预演成功但未返回有效凭证/)).toBeInTheDocument(),
+    );
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
+  });
+
+  it("清理确认文案包含文件总数、预计释放字节、涉及模块数与 L2 影响", async () => {
+    await renderRiskRows({
+      cleanup_list_pending: () =>
+        Promise.resolve(pageOf([RISK_ROWS[1], RISK_ROWS[2]], 2)),
+      cleanup_dry_run: () =>
+        Promise.resolve(
+          ok({
+            totalItems: 2,
+            totalBytes: 12345,
+            breakdown: [
+              { moduleCode: "temp", category: "a", bytes: 10000 },
+              { moduleCode: "browser", category: "b", bytes: 2345 },
+            ],
+            blockedByL3: [],
+            dryRunToken: "tok-confirm",
+          }),
+        ),
+    });
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(rowCheckbox("C:\\Temp\\l2.tmp"));
+
+    const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockClear();
+    clickCleanupConfirming();
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(true),
+    );
+
+    const text = confirmMock.mock.calls[confirmMock.mock.calls.length - 1][0] as string;
+    expect(text).toContain("待清理文件总数：2 项");
+    expect(text).toContain("预计释放空间：");
+    expect(text).toContain("12345 字节");
+    expect(text).toContain("涉及模块数：2 个");
+    expect(text).toContain("L2 影响：含 1 项 L2 风险项");
+    expect(text).toContain("C:\\Temp\\l2.tmp");
+    expect(text).toContain("可能丢失浏览器登录态");
+    expect(text).toContain("重新登录即可恢复");
+  });
+
+  it("勾选 L2 弹二次确认：取消保持未选，确认后才勾选", async () => {
+    await renderRiskRows({
+      cleanup_list_pending: () => Promise.resolve(pageOf([RISK_ROWS[2]], 1)),
+    });
+    const cb = rowCheckbox("C:\\Temp\\l2.tmp");
+
+    vi.mocked(window.confirm).mockReturnValue(false);
+    fireEvent.click(cb);
+    expect(cb.checked).toBe(false);
+    expect(screen.getByText(/已选 0 项/)).toBeInTheDocument();
+    const text = vi.mocked(window.confirm).mock.calls[0][0] as string;
+    expect(text).toContain("L2 风险项二次确认");
+    expect(text).toContain("C:\\Temp\\l2.tmp");
+    expect(text).toContain("可能丢失浏览器登录态");
+    expect(text).toContain("重新登录即可恢复");
+    expect(text).toContain("保险箱");
+
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(cb);
+    expect(cb.checked).toBe(true);
+    expect(screen.getByText(/已选 1 项/)).toBeInTheDocument();
+  });
+
+  it("表头全选只覆盖 L1/L2，不含 L3/L0；包含 L2 时先二次确认", async () => {
+    await renderRiskRows();
+    const l0Row = screen.getByText("C:\\Temp\\l0.tmp").closest("tr")!;
+    const l3Row = screen.getByText("C:\\Windows\\System32\\l3.sys").closest("tr")!;
+    expect(l0Row.querySelector("input[type=checkbox]")).toBeNull();
+    expect(l3Row.querySelector("input[type=checkbox]")).toBeNull();
+    expect(l3Row.querySelector("span[title]")?.getAttribute("title")).toContain("L3 禁止删除");
+    expect(l0Row.querySelector("span[title]")?.getAttribute("title")).toContain("L0");
+
+    const header = screen.getByLabelText("全选可清理项") as HTMLInputElement;
+    vi.mocked(window.confirm).mockReturnValue(false);
+    fireEvent.click(header);
+    expect(screen.getByText(/已选 0 项/)).toBeInTheDocument();
+    const cancelText = vi.mocked(window.confirm).mock.calls[0][0] as string;
+    expect(cancelText).toContain("全选可清理项将包含本页 1 项 L2 风险项");
+    expect(cancelText).toContain("C:\\Temp\\l2.tmp");
+
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(header);
+    await waitFor(() => expect(screen.getByText(/已选 2 项/)).toBeInTheDocument());
+    expect(rowCheckbox("C:\\Temp\\l1.tmp").checked).toBe(true);
+    expect(rowCheckbox("C:\\Temp\\l2.tmp").checked).toBe(true);
+    expect(document.querySelectorAll("tbody input[type=checkbox]").length).toBe(2);
+  });
+
+  it("移除「一键清理 L0」入口，L0/L3 均无勾选路径", async () => {
+    await renderRiskRows();
+    expect(screen.queryByText(/一键清理 L0/)).toBeNull();
+    expect(document.querySelectorAll("tbody input[type=checkbox]").length).toBe(2);
+  });
+
+  it("还原点失败（2007）确认继续时，用同一凭证带 skipRestorePoint 重试", async () => {
+    let execCount = 0;
+    await renderRiskRows({
+      cleanup_list_pending: () => Promise.resolve(pageOf([RISK_ROWS[1]], 1)),
+      cleanup_execute: () => {
+        execCount += 1;
+        if (execCount === 1) {
+          return Promise.resolve({ code: 2007, message: "restore point failed", data: null });
+        }
+        return Promise.resolve(
+          ok({ results: [], deletedCount: 0, failedCount: 0, bytesFreedTotal: 0 }),
+        );
+      },
+    });
+    fireEvent.click(rowCheckbox("C:\\Temp\\l1.tmp"));
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(
+        mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cleanup_execute").length,
+      ).toBe(2),
+    );
+    const execCalls = mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cleanup_execute");
+    expect(execCalls[0][1]).toEqual({ itemIds: [12], dryRunToken: "tok-default" });
+    expect(execCalls[1][1]).toEqual({
+      itemIds: [12],
+      dryRunToken: "tok-default",
+      skipRestorePoint: true,
+    });
+    const confirmTexts = vi.mocked(window.confirm).mock.calls.map(([t]) => String(t));
+    expect(confirmTexts.some((t) => t.includes("系统还原点创建失败"))).toBe(true);
   });
 });

@@ -8,7 +8,9 @@
 //! 不再用 `std::env::current_dir()`（perMachine 安装后 current_dir 指向只读
 //! Program Files，DB/safe_box/rules 更新全部 EACCES）。
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use engine::audit_log::{
     cleanup_stats, list_audit_log, list_scan_sessions, AuditLogEntry, AuditLogFilter, CleanupStats,
@@ -176,12 +178,195 @@ pub async fn scan_start(
     ))
 }
 
+// ===================== issue #53：GUI 清理 DryRun 预演门禁 =====================
+//
+// GUI 的 `cleanup_execute` 不再接受「只传 item_ids 直接删」。必须先调
+// `cleanup_dry_run` 拿到一次性预演凭证（dryRunToken），执行时凭证绑定：
+//   1. 未过期（DRY_RUN_TTL_SECS）；
+//   2. item_ids 集合与预演时完全一致（选择变化必须重演）；
+//   3. 当前 DB 的路径/大小/风险/模块与预演时完整快照一致（防止预演后条目被改）；
+//   4. 只能被一次真实执行消费；还原点创建失败（2007）时归还，允许用户确认后
+//      带 skipRestorePoint 重试；并发/重复点击只有一个请求能领走凭证。
+//
+// 凭证只存在主进程内存里：应用重启后必须重新预演，不落盘也就不存在被伪造/回放
+// 的问题。CLI 不经过这里（它走 execute_items 自己的默认 dry-run 流程），行为不变。
+
+/// 预演凭证有效期（秒）。足够用户看明细、确认选择，又不会长期留可用凭证。
+const DRY_RUN_TTL_SECS: u64 = 10 * 60;
+/// 内存中最多保留的未过期凭证数，防止反复预览导致无界增长。
+const DRY_RUN_MAX_TICKETS: usize = 128;
+
+/// issue #53：本地业务错误码（沿用 2xxx 段）。不改公共错误码表，避免扩大改动面。
+const DRY_RUN_REQUIRED: engine::ipc::error_codes::ErrorCode = engine::ipc::error_codes::ErrorCode {
+    code: 2010,
+    message: "DryRun 预演无效、已过期或选择已变化，请重新预览后再清理",
+};
+
+/// 构造 `cleanup_dry_run` 的 JSON 响应：保持 `DryRunResp` 既有字段名与形状不变，
+/// 只在成功时追加 `dryRunToken`（本 crate 不直接依赖 serde，故用 serde_json::Value 组装）。
+fn dry_run_response_json(resp: &DryRunResp, dry_run_token: Option<&str>) -> serde_json::Value {
+    let mut value = serde_json::to_value(resp).unwrap_or_else(|_| serde_json::json!({}));
+    if let (Some(obj), Some(token)) = (value.as_object_mut(), dry_run_token) {
+        obj.insert(
+            "dryRunToken".to_string(),
+            serde_json::Value::String(token.to_string()),
+        );
+    }
+    value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DryRunTicket {
+    /// 规范化后的 item_ids（升序去重）。
+    item_ids: Vec<i64>,
+    /// 预演时从 DB 收集的完整清单快照（按 itemId 升序）。
+    snapshot: Vec<engine::execute::executor::DryRunManifestItem>,
+    /// Unix 秒；`now >= expires_at` 即失效。
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct DryRunGate {
+    tickets: HashMap<String, DryRunTicket>,
+}
+
+fn dry_run_gate() -> &'static Mutex<DryRunGate> {
+    static GATE: OnceLock<Mutex<DryRunGate>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(DryRunGate::default()))
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn canonical_item_ids(item_ids: &[i64]) -> Vec<i64> {
+    let mut ids = item_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn canonical_manifest(
+    mut items: Vec<engine::execute::executor::DryRunManifestItem>,
+) -> Vec<engine::execute::executor::DryRunManifestItem> {
+    items.sort_by_key(|it| it.item_id);
+    items
+}
+
+fn next_dry_run_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("dr-{}-{}-{}", std::process::id(), seq, nanos)
+}
+
+fn prune_expired_tickets(gate: &mut DryRunGate, now: u64) {
+    gate.tickets.retain(|_, t| t.expires_at > now);
+}
+
+fn issue_dry_run_ticket(
+    gate: &mut DryRunGate,
+    item_ids: &[i64],
+    snapshot: Vec<engine::execute::executor::DryRunManifestItem>,
+    now: u64,
+) -> String {
+    prune_expired_tickets(gate, now);
+    while gate.tickets.len() >= DRY_RUN_MAX_TICKETS {
+        let Some(oldest) = gate
+            .tickets
+            .iter()
+            .min_by_key(|(_, t)| t.expires_at)
+            .map(|(token, _)| token.clone())
+        else {
+            break;
+        };
+        gate.tickets.remove(&oldest);
+    }
+    let token = next_dry_run_token();
+    gate.tickets.insert(
+        token.clone(),
+        DryRunTicket {
+            item_ids: canonical_item_ids(item_ids),
+            snapshot,
+            expires_at: now.saturating_add(DRY_RUN_TTL_SECS),
+        },
+    );
+    token
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DryRunTicketError {
+    Missing,
+    Expired,
+    Mismatch,
+}
+
+fn validate_dry_run_ticket(
+    ticket: &DryRunTicket,
+    item_ids: &[i64],
+    snapshot: &[engine::execute::executor::DryRunManifestItem],
+    now: u64,
+) -> Result<(), DryRunTicketError> {
+    if now >= ticket.expires_at {
+        return Err(DryRunTicketError::Expired);
+    }
+    if ticket.item_ids != canonical_item_ids(item_ids) {
+        return Err(DryRunTicketError::Mismatch);
+    }
+    if ticket.snapshot != snapshot {
+        return Err(DryRunTicketError::Mismatch);
+    }
+    Ok(())
+}
+
+/// 只校验不消费（单测用）：验证凭证与当前选择/快照/时间是否仍匹配。
+#[cfg(test)]
+fn check_dry_run_ticket(
+    gate: &DryRunGate,
+    token: &str,
+    item_ids: &[i64],
+    snapshot: &[engine::execute::executor::DryRunManifestItem],
+    now: u64,
+) -> Result<(), DryRunTicketError> {
+    let ticket = gate.tickets.get(token).ok_or(DryRunTicketError::Missing)?;
+    validate_dry_run_ticket(ticket, item_ids, snapshot, now)
+}
+
+/// 原子领取凭证（成功后即从表中移除，保证单次使用）。
+fn claim_dry_run_ticket(
+    gate: &mut DryRunGate,
+    token: &str,
+    item_ids: &[i64],
+    snapshot: &[engine::execute::executor::DryRunManifestItem],
+    now: u64,
+) -> Result<DryRunTicket, DryRunTicketError> {
+    prune_expired_tickets(gate, now);
+    let ticket = gate.tickets.get(token).ok_or(DryRunTicketError::Missing)?;
+    validate_dry_run_ticket(ticket, item_ids, snapshot, now)?;
+    Ok(gate.tickets.remove(token).expect("ticket checked above"))
+}
+
+/// 还原点创建失败（2007）时归还凭证：用户点「继续」会带 skipRestorePoint 重调。
+fn restore_dry_run_ticket(gate: &mut DryRunGate, token: &str, ticket: DryRunTicket) {
+    gate.tickets.insert(token.to_string(), ticket);
+}
+
 /// `cleanup.dryRun`：加载 rules/ 外部红线 + 打开真实 DB，按 id 从 cleanup_item 取路径跑 dryRun。
+///
+/// issue #53：预演成功后签发 `dryRunToken`，并把它与本次 item_ids + DB 清单快照绑定；
+/// 只有携带这个凭证的 `cleanup_execute` 才能执行。2002/2001 等失败信封不签发凭证。
 #[tauri::command]
 pub async fn cleanup_dry_run(
     item_ids: Vec<i64>,
     paths: tauri::State<'_, AppPaths>,
-) -> Result<Envelope<DryRunResp>, String> {
+) -> Result<Envelope<serde_json::Value>, String> {
     let external_deny = match load_external_deny(&paths.rules_dir) {
         Ok(v) => v,
         Err(_) => return Ok(Envelope::err(INTERNAL)),
@@ -190,11 +375,44 @@ pub async fn cleanup_dry_run(
     let conn = engine::db::conn::open(&paths.data_root).map_err(|e| e.to_string())?;
     let resolver = engine::db::resolver::DbItemPathResolver::new(&conn);
 
-    Ok(handle_dry_run(
-        DryRunReq { item_ids },
+    let env = handle_dry_run(
+        DryRunReq {
+            item_ids: item_ids.clone(),
+        },
         &resolver,
         &external_deny,
-    ))
+    );
+    if env.code != 0 {
+        // 2001（空）/ 2002（L3 红线，data 带 blockedByL3）原样透传，不签发凭证。
+        return Ok(Envelope {
+            code: env.code,
+            message: env.message,
+            data: env
+                .data
+                .as_ref()
+                .map(|resp| dry_run_response_json(resp, None)),
+        });
+    }
+
+    let snapshot = match engine::execute::executor::collect_dry_run_manifest(&conn, &item_ids) {
+        Ok(items) => canonical_manifest(items),
+        Err(e) => {
+            // fail-closed：拿不到完整清单就不签发凭证，宁可让用户重试也不放行。
+            eprintln!("[cleanup_dry_run] 收集预演快照失败: {e}");
+            return Ok(Envelope::err(INTERNAL));
+        }
+    };
+    let Some(resp) = env.data else {
+        return Ok(Envelope::err(INTERNAL));
+    };
+    let token = {
+        let mut gate = match dry_run_gate().lock() {
+            Ok(g) => g,
+            Err(_) => return Ok(Envelope::err(INTERNAL)),
+        };
+        issue_dry_run_ticket(&mut gate, &item_ids, snapshot, now_unix_secs())
+    };
+    Ok(Envelope::ok(dry_run_response_json(&resp, Some(&token))))
 }
 
 /// 定位提权 exe（task-062）。`pub(crate)` 供 task-084 B1 的 auto_scan 复用。
@@ -232,10 +450,16 @@ pub(crate) fn locate_elevation_exe(paths: &AppPaths) -> Option<std::path::PathBu
     None
 }
 
-/// `cleanup.execute`：dryRun 通过后用户确认 → 真删文件。
+/// `cleanup.execute`：必须携带有效 DryRun 预演凭证，且用户确认 → 真删文件。
+///
+/// issue #53：未经 `cleanup_dry_run`（或预演过期/选择变化/凭证已用）一律返回 2010，
+/// 不再允许前端直接传 itemIds 删除。凭证在还原点创建前原子领取；若还原点失败
+/// （2007）则归还，用户确认后带 `skipRestorePoint=true` 可继续使用同一凭证重试。
 #[tauri::command]
 pub async fn cleanup_execute(
     item_ids: Vec<i64>,
+    // issue #53：`cleanup_dry_run` 成功信封里返回的一次性预演凭证。
+    dry_run_token: Option<String>,
     // task-062：用户在「系统还原点创建失败，是否继续清理？」确认框里点「继续」时传 true。
     // 不传 / 传 false = 需要还原点时必须先建成功。
     skip_restore_point: Option<bool>,
@@ -244,11 +468,42 @@ pub async fn cleanup_execute(
     if item_ids.is_empty() {
         return Ok(Envelope::err(engine::ipc::error_codes::DRYRUN_EMPTY));
     }
+    let token = match dry_run_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        Some(t) => t.to_string(),
+        None => return Ok(Envelope::err(DRY_RUN_REQUIRED)),
+    };
     let external_deny = match load_external_deny(&paths.rules_dir) {
         Ok(v) => v,
         Err(_) => return Ok(Envelope::err(INTERNAL)),
     };
     let conn = engine::db::conn::open(&paths.data_root).map_err(|e| e.to_string())?;
+
+    // issue #53：重新收集当前 DB 清单并与预演快照比对；同时原子领取一次性凭证。
+    // 任何一项不一致都 fail-closed，要求前端重新预演。
+    let snapshot = match engine::execute::executor::collect_dry_run_manifest(&conn, &item_ids) {
+        Ok(items) => canonical_manifest(items),
+        Err(e) => {
+            eprintln!("[cleanup_execute] 收集待删清单失败: {e}");
+            return Ok(Envelope::err(INTERNAL));
+        }
+    };
+    let ticket = {
+        let mut gate = match dry_run_gate().lock() {
+            Ok(g) => g,
+            Err(_) => return Ok(Envelope::err(INTERNAL)),
+        };
+        match claim_dry_run_ticket(&mut gate, &token, &item_ids, &snapshot, now_unix_secs()) {
+            Ok(ticket) => ticket,
+            Err(e) => {
+                eprintln!("[cleanup_execute] DryRun 凭证校验失败: {e:?}");
+                return Ok(Envelope::err(DRY_RUN_REQUIRED));
+            }
+        }
+    };
 
     // task-062：含 L2 风险项时，清理前必须建系统还原点。
     //
@@ -263,6 +518,9 @@ pub async fn cleanup_execute(
                     Some(p) => p,
                     None => {
                         eprintln!("[cleanup_execute] 提权 exe 未找到");
+                        if let Ok(mut gate) = dry_run_gate().lock() {
+                            restore_dry_run_ticket(&mut gate, &token, ticket);
+                        }
                         return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
                     }
                 };
@@ -271,6 +529,10 @@ pub async fn cleanup_execute(
                     // 2007：前端据此弹「是否继续清理？」确认框，用户点继续后带
                     // skipRestorePoint=true 重调本命令。原因只在日志里——
                     // Envelope 的 data 类型被 ExecuteSummary 钉死，塞不进字符串。
+                    // 归还预演凭证，让用户确认后的重试仍能通过门禁。
+                    if let Ok(mut gate) = dry_run_gate().lock() {
+                        restore_dry_run_ticket(&mut gate, &token, ticket);
+                    }
                     return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
                 }
             }
@@ -1998,5 +2260,140 @@ pub async fn notification_history_clear(
             eprintln!("[notification_history_clear] {e}");
             Ok(Envelope::err(INTERNAL))
         }
+    }
+}
+
+#[cfg(test)]
+mod dry_run_gate_tests {
+    use super::*;
+    use engine::execute::executor::DryRunManifestItem;
+
+    fn item(id: i64, path: &str, size: u64, risk: &str) -> DryRunManifestItem {
+        DryRunManifestItem {
+            item_id: id,
+            path: path.to_string(),
+            size_bytes: size,
+            risk_level: risk.to_string(),
+            module_code: "temp".to_string(),
+            category: "user_temp".to_string(),
+        }
+    }
+
+    fn seed() -> (DryRunGate, Vec<i64>, Vec<DryRunManifestItem>) {
+        let gate = DryRunGate::default();
+        let ids = vec![2, 1, 2];
+        let snapshot = vec![
+            item(1, r"C:\Temp\a.tmp", 10, "L1"),
+            item(2, r"C:\Temp\b.tmp", 20, "L2"),
+        ];
+        (gate, ids, snapshot)
+    }
+
+    #[test]
+    fn ticket_rejects_selection_change_snapshot_change_and_expiry() {
+        let (mut gate, ids, snapshot) = seed();
+        let token = issue_dry_run_ticket(&mut gate, &ids, snapshot.clone(), 1_000);
+
+        // item_ids 的顺序/重复不影响集合语义。
+        assert_eq!(
+            check_dry_run_ticket(&gate, &token, &[2, 1], &snapshot, 1_001),
+            Ok(())
+        );
+        // 选择变化 → 必须重新预演。
+        assert_eq!(
+            check_dry_run_ticket(&gate, &token, &[1], &snapshot, 1_001),
+            Err(DryRunTicketError::Mismatch)
+        );
+        assert_eq!(
+            check_dry_run_ticket(&gate, &token, &[1, 2, 3], &snapshot, 1_001),
+            Err(DryRunTicketError::Mismatch)
+        );
+        // 预演后 DB 清单被改（路径/风险）→ 也必须重新预演。
+        let mut changed_path = snapshot.clone();
+        changed_path[0].path = r"C:\Windows\System32\evil.dll".into();
+        assert_eq!(
+            check_dry_run_ticket(&gate, &token, &ids, &changed_path, 1_001),
+            Err(DryRunTicketError::Mismatch)
+        );
+        let mut changed_risk = snapshot.clone();
+        changed_risk[1].risk_level = "L1".into();
+        assert_eq!(
+            check_dry_run_ticket(&gate, &token, &ids, &changed_risk, 1_001),
+            Err(DryRunTicketError::Mismatch)
+        );
+        // 过期（边界 now == expires_at 即失效）→ 必须重新预演。
+        assert_eq!(
+            check_dry_run_ticket(&gate, &token, &ids, &snapshot, 1_000 + DRY_RUN_TTL_SECS),
+            Err(DryRunTicketError::Expired)
+        );
+    }
+
+    #[test]
+    fn ticket_is_single_use_for_concurrent_or_repeated_execute() {
+        let (mut gate, ids, snapshot) = seed();
+        let token = issue_dry_run_ticket(&mut gate, &ids, snapshot.clone(), 1_000);
+        let ticket =
+            claim_dry_run_ticket(&mut gate, &token, &ids, &snapshot, 1_001).expect("first claim");
+
+        // 第二次（并发/重复点击）拿不到凭证。
+        assert_eq!(
+            claim_dry_run_ticket(&mut gate, &token, &ids, &snapshot, 1_001),
+            Err(DryRunTicketError::Missing)
+        );
+
+        // 2007 归还后，带 skipRestorePoint 的重试可再次领取。
+        restore_dry_run_ticket(&mut gate, &token, ticket);
+        assert!(claim_dry_run_ticket(&mut gate, &token, &ids, &snapshot, 1_002).is_ok());
+    }
+
+    #[test]
+    fn missing_or_unknown_token_is_rejected() {
+        let (mut gate, ids, snapshot) = seed();
+        assert_eq!(
+            check_dry_run_ticket(&gate, "nope", &ids, &snapshot, 1_000),
+            Err(DryRunTicketError::Missing)
+        );
+        assert_eq!(
+            claim_dry_run_ticket(&mut gate, "nope", &ids, &snapshot, 1_000),
+            Err(DryRunTicketError::Missing)
+        );
+        // 失败的领取不会消费已有凭证。
+        let token = issue_dry_run_ticket(&mut gate, &ids, snapshot.clone(), 1_000);
+        assert!(claim_dry_run_ticket(&mut gate, &token, &ids, &snapshot, 1_001).is_ok());
+    }
+
+    #[test]
+    fn issuing_prunes_expired_and_caps_ticket_store() {
+        let mut gate = DryRunGate::default();
+        let snapshot = vec![item(1, r"C:\Temp\a.tmp", 10, "L1")];
+        let old = issue_dry_run_ticket(&mut gate, &[1], snapshot.clone(), 0);
+        let _ = issue_dry_run_ticket(&mut gate, &[1], snapshot.clone(), DRY_RUN_TTL_SECS + 1);
+        assert!(
+            !gate.tickets.contains_key(&old),
+            "过期凭证应在签发新凭证时清理"
+        );
+        for _ in 0..(DRY_RUN_MAX_TICKETS + 5) {
+            let _ = issue_dry_run_ticket(&mut gate, &[1], snapshot.clone(), DRY_RUN_TTL_SECS + 2);
+        }
+        assert!(gate.tickets.len() <= DRY_RUN_MAX_TICKETS);
+    }
+
+    #[test]
+    fn dry_run_response_with_token_keeps_existing_shape() {
+        let resp = DryRunResp {
+            total_items: 1,
+            total_bytes: 10,
+            breakdown: vec![],
+            blocked_by_l3: vec![],
+        };
+        let value = dry_run_response_json(&resp, Some("token-1"));
+        assert_eq!(value["totalItems"], 1);
+        assert_eq!(value["totalBytes"], 10);
+        assert!(value["breakdown"].is_array());
+        assert!(value["blockedByL3"].is_array());
+        assert_eq!(value["dryRunToken"], "token-1");
+
+        let without_token = dry_run_response_json(&resp, None);
+        assert!(without_token.get("dryRunToken").is_none());
     }
 }
