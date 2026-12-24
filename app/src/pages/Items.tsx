@@ -21,6 +21,13 @@
 // task-052 G2：列表分页。原实现硬编码 `limit: 100`，第 101 条之后的条目（例如
 // %TEMP% 里被锁住的小文件）在 UI 上根本找不到 —— 走查 G2 缺陷。现在改为
 // `{ page, pageSize }` 分页入参 + 底部翻页栏，翻页时清空勾选（避免跨页误删）。
+//
+// issue #53：清理强制 DryRun 预演门禁 + 确认 + L3/L0 语义统一。
+// - 「清理已选」必经 DryRun：复用当前选择的有效预演，或在无有效预演时自动补跑；
+//   后端 `cleanup_execute` 还要求一次性 `dryRunToken`，选择变化/过期必须重演；
+// - 清理确认展示 文件总数 / 预计释放字节 / 涉及模块数 / L2 影响；
+// - L2 勾选与表头全选 L2 均弹二次确认；L3 与 L0 行不渲染 checkbox、不可被提交；
+// - 移除「一键清理 L0」，与「L0 仅提示，不参与清理」的文案/文档保持一致。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -238,12 +245,102 @@ function dedupeProcs(procs: LockingProcess[]): LockingProcess[] {
 
 type Status = "loading" | "ok" | "error";
 
+/** issue #53：`cleanup_dry_run` 成功信封额外带回一次性预演凭证。 */
+type DryRunWithToken = DryRunResp & { dryRunToken?: string | null };
+
 /** task-040：预览面板状态（判别联合，便于按 kind 分支渲染与整体清空）。 */
 type Preview =
-  | { kind: "ok"; resp: DryRunResp }
+  | { kind: "ok"; resp: DryRunResp; token: string; itemIds: number[] }
   | { kind: "empty" }
   | { kind: "blocked"; blocked: BlockedItem[] }
   | { kind: "error"; message: string };
+
+/**
+ * issue #53：只有 L1 / L2 允许勾选与提交。
+ *
+ * - L0：只读提示，不参与清理（与风险徽标文案、USER_GUIDE 一致）；
+ * - L3：红线禁止删除，必须连 checkbox 都不渲染，也不能被表头全选带进来；
+ * - 未知等级：保守处理，不允许清理。
+ */
+function isSelectableRisk(level: string): boolean {
+  return level === "L1" || level === "L2";
+}
+
+/** 不渲染 checkbox 时给用户/测试的明确原因。 */
+function notSelectableHint(level: string): string {
+  if (level === "L3") return "L3 禁止删除";
+  if (level === "L0") return "L0 仅提示，不参与清理";
+  return `未知风险等级 ${level || "?"}，不可清理`;
+}
+
+/** 两个 id 列表是否表示同一集合（顺序/重复不影响）。 */
+function sameIdSet(a: number[], b: Iterable<number>): boolean {
+  const as = new Set(a);
+  const bs = new Set(b);
+  if (as.size !== bs.size) return false;
+  for (const id of as) {
+    if (!bs.has(id)) return false;
+  }
+  return true;
+}
+
+/** 本次预演涉及的模块数（后端 breakdown 按模块+类别聚合，取模块去重）。 */
+function moduleCountOf(resp: DryRunResp): number {
+  return new Set((resp.breakdown ?? []).map((b) => b.moduleCode)).size;
+}
+
+/** issue #53：L2 项勾选时的二次确认文案（影响 / 删除后会怎样 / 如何恢复）。 */
+function buildL2ConfirmText(item: PendingItem): string {
+  const impact =
+    item.impactNote?.trim() ||
+    "可能是正在运行的程序正在使用的文件（如临时安装包、更新下载缓存），删除可能让该程序报错";
+  const after = item.rebuildNote?.trim() || "相关程序可能需要重新下载或重建该文件";
+  return [
+    "L2 风险项二次确认",
+    "",
+    `路径：${item.path}`,
+    `影响是什么：${impact}`,
+    `删除后会怎样：${after}`,
+    "如何恢复：文件会先移入保险箱（7 天内可恢复）；清理前会尝试创建系统还原点。",
+    "",
+    "确认勾选该项？",
+  ].join("\n");
+}
+
+/** issue #53：清理确认文案（文件总数 / 预计释放字节 / 涉及模块数 / L2 影响）。 */
+function buildCleanupConfirmText(ids: number[], resp: DryRunResp, rows: PendingItem[]): string {
+  const idSet = new Set(ids);
+  const l2Items = rows.filter((r) => idSet.has(r.id) && r.riskLevel === "L2");
+  // 方案/跨页勾选的 id 不在当前页 rows 里，风险等级无法在本地明细中确认；
+  // 此时不能声称「不含 L2」，交给后端执行前复核并触发还原点。
+  const offPageCount = ids.filter((id) => !rows.some((r) => r.id === id)).length;
+  const l2Line =
+    l2Items.length > 0
+      ? `L2 影响：含 ${l2Items.length} 项 L2 风险项，清理前会创建系统还原点` +
+        (offPageCount > 0 ? `；另有 ${offPageCount} 项不在当前页，风险等级由后端执行前复核` : "")
+      : offPageCount > 0
+        ? `L2 影响：当前页不含 L2；另有 ${offPageCount} 项不在当前页，若含 L2 由后端自动创建系统还原点`
+        : "L2 影响：本次不含 L2 风险项";
+  const lines = [
+    "清理确认",
+    "",
+    `待清理文件总数：${resp.totalItems} 项`,
+    `预计释放空间：${formatBytes(resp.totalBytes)}（${resp.totalBytes} 字节）`,
+    `涉及模块数：${moduleCountOf(resp)} 个`,
+    l2Line,
+  ];
+  if (l2Items.length > 0) {
+    lines.push("", "L2 项明细：");
+    for (const r of l2Items.slice(0, 5)) {
+      lines.push(`- ${r.path}`);
+      lines.push(`  影响：${r.impactNote?.trim() || riskMeta("L2").hint}`);
+      if (r.rebuildNote?.trim()) lines.push(`  删除后：${r.rebuildNote.trim()}`);
+    }
+    if (l2Items.length > 5) lines.push(`…另有 ${l2Items.length - 5} 项`);
+  }
+  lines.push("", "确认执行清理？");
+  return lines.join("\n");
+}
 
 /** 预览面板统一底色/文字/边框（与既有 result 提示条同风格）。 */
 const panelStyle = (bg: string, fg: string, border: string): React.CSSProperties => ({
@@ -435,9 +532,15 @@ export default function Items({
    * 2. 回到第 1 页——筛完只剩 2 页却停在第 5 页会直接空白；
    * 3. 用新盘符重新拉（`load` 的第三个参数显式传，不等 state 更新）。
    */
+  // issue #53：任何勾选变化都必须立即让旧 DryRun 预演/凭证失效。
+  const changeSelection = useCallback((next: Set<number>) => {
+    setPreview(null);
+    setSelected(next);
+  }, []);
+
   const changeDriveFilter = (drive: string) => {
     setDriveFilter(drive);
-    setSelected(new Set());
+    changeSelection(new Set());
     setPage(1);
     void load(1, pageSize, drive);
   };
@@ -456,11 +559,10 @@ export default function Items({
   useEffect(() => {
     if (!planApply || planApply.itemIds.length === 0) return;
     planApplied.current = true;
-    setSelected(new Set(planApply.itemIds));
+    changeSelection(new Set(planApply.itemIds));
     setPlanNotice(planApply.notice);
-    setPreview(null); // 勾选变了，旧预览失效（与 C8 的处理一致）
     onPlanConsumed?.();
-  }, [planApply, onPlanConsumed]);
+  }, [planApply, onPlanConsumed, changeSelection]);
 
   // task-072：把当前勾选报告给外层——「方案」页的「保存」按钮要显示能存多少项。
   useEffect(() => {
@@ -501,7 +603,7 @@ export default function Items({
           rows.filter((r) => draftPaths.has(r.path)).map((r) => r.id),
         );
         if (restored.size > 0) {
-          setSelected(restored);
+          changeSelection(restored);
           setMsg(`已恢复上次会话的 ${restored.size} 项勾选`);
         }
       } catch {
@@ -510,7 +612,7 @@ export default function Items({
         draftHydrated.current = true;
       }
     })();
-  }, [status, rows]);
+  }, [status, rows, changeSelection]);
 
   // task-084 C2：恢复完成后，勾选一变就即时覆写整张草稿。
   useEffect(() => {
@@ -534,23 +636,29 @@ export default function Items({
       const maxPage = Math.max(1, Math.ceil(total / pageSize));
       const target = Math.min(Math.max(1, next), maxPage);
       if (target === page) return;
-      setSelected(new Set());
-      setPreview(null);
+      changeSelection(new Set());
       setResult(null);
       void load(target, pageSize);
     },
-    [page, pageSize, total, load],
+    [page, pageSize, total, load, changeSelection],
   );
 
   const toggle = (id: number) => {
+    const row = rows.find((r) => r.id === id);
+    // issue #53：L3 红线 / L0 只读 / 未知等级都不可勾选（正常也不会有 checkbox）。
+    if (!row || !isSelectableRisk(row.riskLevel)) return;
+    // PRD P0-3 / issue #53：L2 勾选必须二次确认，取消则不勾选（默认不勾）。
+    if (!selected.has(id) && row.riskLevel === "L2") {
+      if (!window.confirm(buildL2ConfirmText(row))) return;
+    }
     // C8：勾选集合一变，旧预览就失效。
-    setPreview(null);
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+    setPreview(null);
   };
 
   const totalSelectedBytes = rows
@@ -564,37 +672,94 @@ export default function Items({
   const l1Count = l1Rows.length;
   const l1Bytes = l1Rows.reduce((sum, r) => sum + r.sizeBytes, 0);
 
+  // issue #53：表头全选只能覆盖可清理项（L1/L2）；L0/L3/未知等级永不进选择集。
+  const selectableRows = rows.filter((r) => isSelectableRisk(r.riskLevel));
+  const allSelectableSelected =
+    selectableRows.length > 0 && selectableRows.every((r) => selected.has(r.id));
+
   const selectAllL1 = useCallback(() => {
-    setSelected(new Set(l1Rows.map((r) => r.id)));
-  }, [l1Rows]);
+    changeSelection(new Set(l1Rows.map((r) => r.id)));
+  }, [l1Rows, changeSelection]);
 
   // task-049：三态互斥（清理 / 重试 / 预览 任一为真时，其余操作按钮禁用）。
   const busy = cleaning || retrying || previewing;
 
-  // task-064：本页的 L0 提示项（task-084 B2「一键清理 L0」用）。
-  // L0 = 完全无风险临时文件（风险徽标底色最淡）。同样**只统计当前页**。
-  const l0Rows = rows.filter((r) => r.riskLevel === "L0");
-  const l0Count = l0Rows.length;
-  const l0Bytes = l0Rows.reduce((sum, r) => sum + r.sizeBytes, 0);
+  // issue #53：防止重复点击在 React state 落地前发出两次预演/执行请求。
+  // 后端一次性凭证仍会兜底，但前端不应主动制造重复 UAC / 重复删除。
+  const actionInFlight = useRef(false);
 
   /**
-   * 清理核心（供「清理已选」与 task-084 B2「一键清理 L0」共用）。
+   * issue #53：DryRun 预演核心。
    *
-   * 抽出而不是各自内联：两处都要走「接住 2007 还原点失败 → 让用户决定继续」这条
-   * 路径，还要渲染统一的结果条 + 重拉列表。唯一区别是 ids 来源不同。
+   * - 成功后缓存 `{ resp, token, itemIds }`，凭证与本次选择严格绑定；
+   * - `force=true` 用于手动点「预览可清理项」时重新取一份新凭证；
+   * - `force=false` 用于「清理已选」：若当前选择已有有效预演结果就直接复用，
+   *   否则自动补跑一次 DryRun——保证「未经预演不能执行」且不打断既有用户路径。
    */
-  const runCleanup = useCallback(
-    async (ids: number[]) => {
-      if (ids.length === 0 || busy) return;
+  const runDryRun = useCallback(
+    async (
+      ids: number[],
+      force: boolean,
+    ): Promise<{ resp: DryRunResp; token: string } | null> => {
+      if (
+        !force &&
+        preview?.kind === "ok" &&
+        preview.token !== "" &&
+        sameIdSet(preview.itemIds, ids)
+      ) {
+        return { resp: preview.resp, token: preview.token };
+      }
+      setPreviewing(true);
+      setPreview(null);
+      try {
+        const env = await apiRaw<DryRunWithToken>("cleanup_dry_run", { itemIds: ids });
+        if (env.code === 0 && env.data) {
+          const token = env.data.dryRunToken ?? "";
+          if (!token) {
+            setPreview({ kind: "error", message: "预演成功但未返回有效凭证，请重试" });
+            return null;
+          }
+          setPreview({ kind: "ok", resp: env.data, token, itemIds: [...ids] });
+          return { resp: env.data, token };
+        } else if (env.code === 2002) {
+          // C4：L3 命中明细就在失败信封的 data 上。
+          setPreview({ kind: "blocked", blocked: env.data?.blockedByL3 ?? [] });
+          return null;
+        } else if (env.code === 2001) {
+          // C5
+          setPreview({ kind: "empty" });
+          return null;
+        } else {
+          // C6
+          setPreview({ kind: "error", message: env.message });
+          return null;
+        }
+      } catch (e) {
+        // C6：invoke 本身 reject（命令未注册 / 序列化失败等）。
+        setPreview({ kind: "error", message: String(e) });
+        return null;
+      } finally {
+        setPreviewing(false);
+      }
+    },
+    [preview],
+  );
+
+  /** issue #53：真正调用 cleanup_execute（必须携带 DryRun 凭证）。 */
+  const executeCleanup = useCallback(
+    async (ids: number[], dryRunToken: string) => {
       setCleaning(true);
       setResult(null);
-      // C8：清理成功后清单会变，预览必然过期。
+      // C8：清理开始后预演结果会被消费，立即清掉旧预览。
       setPreview(null);
       try {
         // task-062：含 L2 风险项时后端会先建系统还原点（弹一次 UAC）。
         // 用 apiRaw 而不是 api——需要接住 2007（还原点失败）这个业务码，
         // api() 会把它当异常抛掉，拿不到码就没法区分「还原点失败」和「清理失败」。
-        let env = await apiRaw<ExecuteSummary>("cleanup_execute", { itemIds: ids });
+        let env = await apiRaw<ExecuteSummary>("cleanup_execute", {
+          itemIds: ids,
+          dryRunToken,
+        });
         if (env.code === 2007) {
           // 还原点创建失败（最常见原因：系统还原被关闭 / UAC 被拒）。
           // 让用户自己决定要不要继续——不替他做决定，但也不让流程卡死。
@@ -613,9 +778,10 @@ export default function Items({
             });
             return;
           }
-          // 用户确认继续 → 带 skipRestorePoint 重调。
+          // 用户确认继续 → 带 skipRestorePoint 重调（后端在 2007 时已归还凭证）。
           env = await apiRaw<ExecuteSummary>("cleanup_execute", {
             itemIds: ids,
+            dryRunToken,
             skipRestorePoint: true,
           });
         }
@@ -659,25 +825,48 @@ export default function Items({
         setCleaning(false);
       }
     },
-    [busy, load]
+    [load],
+  );
+
+  /**
+   * 清理入口（「清理已选」）：
+   * DryRun 预演（复用或补跑）→ 展示确认信息 → 用户确认 → 携带凭证执行。
+   */
+  const runCleanup = useCallback(
+    async (requestedIds: number[]) => {
+      if (requestedIds.length === 0 || busy || actionInFlight.current) return;
+      // issue #53：防御性过滤——只允许已知的 L1/L2；已知 L0/L3/未知等级绝不提交。
+      const ids = requestedIds.filter((id) => {
+        const row = rows.find((r) => r.id === id);
+        return row ? isSelectableRisk(row.riskLevel) : true;
+      });
+      if (ids.length === 0) {
+        setResult({
+          tone: "fail",
+          headline: "没有可清理的条目：L0 仅提示、L3 禁止删除",
+          failures: [],
+          refused: [],
+        });
+        return;
+      }
+      actionInFlight.current = true;
+      try {
+        const dry = await runDryRun(ids, false);
+        if (!dry) return; // blocked / empty / error 已由预览面板展示，绝不进入 execute
+        const go = window.confirm(buildCleanupConfirmText(ids, dry.resp, rows));
+        if (!go) return;
+        await executeCleanup(ids, dry.token);
+      } finally {
+        actionInFlight.current = false;
+      }
+    },
+    [busy, rows, runDryRun, executeCleanup],
   );
 
   const cleanup = useCallback(
     () => runCleanup(Array.from(selected)),
-    [runCleanup, selected]
+    [runCleanup, selected],
   );
-
-  // task-084 B2：一键清理 L0。直接清本页所有 L0 项，不要求先手动勾选。
-  const cleanL0 = useCallback(() => {
-    if (l0Count === 0 || busy) return;
-    const roomHint = formatBytes(l0Bytes);
-    const go = window.confirm(
-      `将清理本页 ${l0Count} 项 L0 无风险临时文件（约 ${roomHint}）。\n\n` +
-      "L0 为完全无风险项，删除不影响系统；清理前仍会创建系统还原点。是否继续？",
-    );
-    if (!go) return;
-    runCleanup(l0Rows.map((r) => r.id));
-  }, [l0Count, l0Bytes, l0Rows, busy, runCleanup]);
 
   // task-063：导出报告。把本次清理结果原样传回后端渲染（结果只在前端内存里）。
   const exportReport = useCallback(
@@ -719,14 +908,14 @@ export default function Items({
         itemIds: number[];
         message: string;
       }>("recommend_plan", { targetMb: Math.round(gb * 1024) });
-      setSelected(new Set(resp.itemIds));
+      changeSelection(new Set(resp.itemIds));
       setRecommendMsg(resp.message);
     } catch (e) {
       setRecommendMsg(`推荐失败：${String(e)}`);
     } finally {
       setRecommending(false);
     }
-  }, [targetGb]);
+  }, [targetGb, changeSelection]);
 
   // task-049 C10/C11：确认 → 关闭占用进程 → 自动重试删除。
   // C12：与 cleanup / preview 共用 busy，重试按钮同样纳入三态互斥。
@@ -784,8 +973,7 @@ export default function Items({
         refused: resp.shutdown.refused,
       });
       // 无论成败都重拉清单、清空选中与预览。
-      setSelected(new Set());
-      setPreview(null);
+      changeSelection(new Set());
       await load();
     } catch (e) {
       // 失败时保留原失败明细，用户还能再点一次重试。
@@ -798,37 +986,19 @@ export default function Items({
       setShutdownSecs(null);
       setRetrying(false);
     }
-  }, [result, busy, load, autoRestartOnClose]);
+  }, [result, busy, load, autoRestartOnClose, changeSelection]);
 
-  // task-040 C2：只读预览。走 apiRaw 以拿回 2002 信封里的 blockedByL3。
+  // task-040 C2：手动预览。走 apiRaw 以拿回 2002 信封里的 blockedByL3；
+  // issue #53：成功时缓存一次性 DryRun 凭证，供随后「清理已选」绑定使用。
   const previewSelection = useCallback(async () => {
-    if (selected.size === 0 || busy) return;
-    setPreviewing(true);
-    setPreview(null);
+    if (selected.size === 0 || busy || actionInFlight.current) return;
+    actionInFlight.current = true;
     try {
-      const env = await apiRaw<DryRunResp>("cleanup_dry_run", {
-        itemIds: Array.from(selected),
-      });
-      if (env.code === 0 && env.data) {
-        // C3
-        setPreview({ kind: "ok", resp: env.data });
-      } else if (env.code === 2002) {
-        // C4：L3 命中明细就在失败信封的 data 上。
-        setPreview({ kind: "blocked", blocked: env.data?.blockedByL3 ?? [] });
-      } else if (env.code === 2001) {
-        // C5
-        setPreview({ kind: "empty" });
-      } else {
-        // C6
-        setPreview({ kind: "error", message: env.message });
-      }
-    } catch (e) {
-      // C6：invoke 本身 reject（命令未注册 / 序列化失败等）。
-      setPreview({ kind: "error", message: String(e) });
+      await runDryRun(Array.from(selected), true);
     } finally {
-      setPreviewing(false);
+      actionInFlight.current = false;
     }
-  }, [selected, busy]);
+  }, [selected, busy, runDryRun]);
 
   // task-083：把一行渲染成 <tr>。抽到函数里是因为分组渲染时每组要复用同一套
   // checkbox / hover / 风险徽标逻辑，避免重复。
@@ -840,7 +1010,19 @@ export default function Items({
       style={{ background: hoverRowId === r.id ? "var(--surface)" : "transparent" }}
     >
       <td style={tdStyle}>
-        <input type="checkbox" checked={selected.has(r.id)} onChange={() => toggle(r.id)} />
+        {/* issue #53：只有 L1/L2 有 checkbox；L3 禁止删除、L0 只读，均不提供勾选入口。 */}
+        {isSelectableRisk(r.riskLevel) ? (
+          <input
+            type="checkbox"
+            checked={selected.has(r.id)}
+            onChange={() => toggle(r.id)}
+            aria-label={`选择 ${r.path}`}
+          />
+        ) : (
+          <span style={{ color: "var(--text-muted)" }} title={notSelectableHint(r.riskLevel)}>
+            —
+          </span>
+        )}
       </td>
       <td style={tdStyle}>
         {/* task-083：hover 文案优先用规则库逐项说明（impact/rebuild note），
@@ -1075,28 +1257,6 @@ export default function Items({
         >
           全选 L1（安全）
         </button>
-        {/* task-084 B2：一键清理 L0。L0 = 完全无风险临时文件，直接清，不用先勾选。
-            底色用 muted 灰——刻意比 L1 绿色更「弱」，体现「无风险」不是「亮点」。 */}
-        <button
-          onClick={cleanL0}
-          disabled={busy || l0Count === 0}
-          title={
-            l0Count === 0
-              ? "本页没有 L0 无风险项"
-              : `一键清理本页 ${l0Count} 项 L0 临时文件（约 ${formatBytes(l0Bytes)}）`
-          }
-          style={{
-            padding: "6px 14px",
-            borderRadius: 6,
-            border: "1px solid var(--border)",
-            background: l0Count === 0 ? "var(--surface)" : "var(--bg)",
-            color: l0Count === 0 ? "var(--text-muted)" : "var(--text)",
-            fontSize: 13,
-            cursor: l0Count === 0 ? "not-allowed" : "pointer",
-          }}
-        >
-          {cleaning ? "清理中…" : "一键清理 L0"}
-        </button>
         <button
           onClick={previewSelection}
           disabled={selected.size === 0 || busy}
@@ -1297,7 +1457,7 @@ export default function Items({
       {preview?.kind === "ok" && (
         <div style={panelStyle("rgba(37, 99, 235, 0.12)", "#3b82f6", "rgba(37, 99, 235, 0.4)")}>
           <div style={{ fontWeight: 600, marginBottom: 6 }}>
-            {formatDryRunHeadline(preview.resp)}
+            {formatDryRunHeadline(preview.resp)} · 涉及 {moduleCountOf(preview.resp)} 个模块
           </div>
           {sortBreakdown(preview.resp.breakdown).map((row) => (
             <div key={`${row.moduleCode}/${row.category}`} style={{ marginBottom: 2 }}>
@@ -1305,7 +1465,7 @@ export default function Items({
             </div>
           ))}
           <div style={{ marginTop: 8, color: "#3b82f6" }}>
-            确认无误后点上方「清理已选」执行
+            预演已绑定当前选择；点上方「清理已选」后会先展示确认信息，再执行清理
           </div>
         </div>
       )}
@@ -1370,12 +1530,27 @@ export default function Items({
               <th style={{ ...thStyle, width: 32 }}>
                 <input
                   type="checkbox"
-                  checked={rows.length > 0 && selected.size === rows.length}
+                  checked={allSelectableSelected}
+                  disabled={selectableRows.length === 0}
+                  aria-label="全选可清理项"
                   onChange={(e) => {
-                    // C8：全选/全不选同样让旧预览失效。
-                    setPreview(null);
-                    if (e.target.checked) setSelected(new Set(rows.map((r) => r.id)));
-                    else setSelected(new Set());
+                    if (!e.target.checked) {
+                      changeSelection(new Set());
+                      return;
+                    }
+                    // issue #53：L2 需要二次确认，表头全选也不能绕过；L3/L0 永不入集。
+                    const l2Items = selectableRows.filter((r) => r.riskLevel === "L2");
+                    if (l2Items.length > 0) {
+                      const lines = l2Items.slice(0, 5).map((r) => `- ${r.path}`);
+                      if (l2Items.length > 5) lines.push(`…另有 ${l2Items.length - 5} 项`);
+                      const go = window.confirm(
+                        `全选可清理项将包含本页 ${l2Items.length} 项 L2 风险项：\n\n` +
+                          `${lines.join("\n")}\n\n` +
+                          "L2 项清理前会创建系统还原点，文件会先移入保险箱（7 天内可恢复）。是否继续全选？",
+                      );
+                      if (!go) return;
+                    }
+                    changeSelection(new Set(selectableRows.map((r) => r.id)));
                   }}
                 />
               </th>

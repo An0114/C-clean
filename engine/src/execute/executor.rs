@@ -59,6 +59,89 @@ pub struct ExecuteSummary {
     pub disk_after_bytes: Option<u64>,
 }
 
+/// issue #53：DryRun 预演 / `dry_run_snapshot` 使用的完整待删清单条目。
+///
+/// 旧实现只在 `cleanup_task.dry_run_snapshot` 里写一串 `item_ids`，既无法回答
+/// 「当时到底准备删哪些路径、各多大、风险等级是什么」，也无法把 GUI 的预演结果
+/// 与真正执行绑定。现在统一用这份完整清单：预演时作为快照存档，执行时作为
+/// 审计证据写入 `cleanup_task.dry_run_snapshot`。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DryRunManifestItem {
+    pub item_id: i64,
+    pub path: String,
+    pub size_bytes: u64,
+    pub risk_level: String,
+    pub module_code: String,
+    pub category: String,
+}
+
+/// 从 `cleanup_item` 收集完整待删清单（按入参 `item_ids` 顺序）。
+///
+/// 查不到的 id 直接跳过（与 `execute_items` 的 skip 语义一致）；其他 SQL 错误
+/// 返回 `Err`，由调用方决定 fail-closed 还是降级写最小快照。
+pub fn collect_dry_run_manifest(
+    conn: &Connection,
+    item_ids: &[i64],
+) -> Result<Vec<DryRunManifestItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, path, size_bytes, risk_level, module_code, category
+             FROM cleanup_item WHERE id = ?1",
+        )
+        .map_err(|e| format!("collect_dry_run_manifest prepare: {e}"))?;
+    let mut out = Vec::with_capacity(item_ids.len());
+    for &id in item_ids {
+        let row = stmt.query_row([id], |r| {
+            Ok(DryRunManifestItem {
+                item_id: r.get(0)?,
+                path: r.get(1)?,
+                size_bytes: r.get::<_, i64>(2).map(|v| v.max(0) as u64)?,
+                risk_level: r.get(3)?,
+                module_code: r.get(4)?,
+                category: r.get(5)?,
+            })
+        });
+        match row {
+            Ok(item) => out.push(item),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(format!("collect_dry_run_manifest id={id}: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+/// 把完整待删清单序列化为 `cleanup_task.dry_run_snapshot` 的 JSON 文本。
+///
+/// 外层对象与残留扫描的 `{"source":"residual_scan",...}` 保持同一风格，
+/// 便于以后按 `source` 区分两类任务。
+pub fn dry_run_snapshot_json(conn: &Connection, item_ids: &[i64]) -> String {
+    match collect_dry_run_manifest(conn, item_ids) {
+        Ok(items) => {
+            let total_items = items.len();
+            let total_bytes: u64 = items.iter().map(|it| it.size_bytes).sum();
+            serde_json::json!({
+                "source": "cleanup_execute",
+                "totalItems": total_items,
+                "totalBytes": total_bytes,
+                "items": items,
+            })
+            .to_string()
+        }
+        Err(e) => {
+            // 快照收集失败不能阻断清理（清理本身还会逐条重跑白名单），
+            // 但退化为 ids 清单时明确标注，避免事后误以为只有这些 id。
+            eprintln!("[executor] dry_run_snapshot 收集失败，降级写 itemIds: {e}");
+            serde_json::json!({
+                "source": "cleanup_execute",
+                "fallback": "item_ids_only",
+                "itemIds": item_ids,
+            })
+            .to_string()
+        }
+    }
+}
+
 /// 一次 execute_items 调用的聚合（写 cleanup_task 用）。
 struct BatchSummary {
     freed_bytes: i64,
@@ -166,10 +249,7 @@ where
          (session_id, started_at, finished_at, disk_before_bytes, disk_after_bytes,
           freed_bytes, success_count, fail_count, skip_count, dry_run_snapshot, safebox_enabled)
          VALUES (NULL, ?1, ?1, 0, 0, 0, 0, 0, 0, ?2, 0)",
-        params![
-            now,
-            &serde_json::to_string(item_ids).unwrap_or_else(|_| "[]".into())
-        ],
+        params![now, &dry_run_snapshot_json(conn, item_ids)],
     ) {
         Ok(_) => conn.last_insert_rowid(),
         Err(e) => {

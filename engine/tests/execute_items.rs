@@ -29,6 +29,25 @@ fn insert_item(conn: &rusqlite::Connection, sid: i64, path: &str) -> i64 {
     conn.last_insert_rowid()
 }
 
+fn insert_item_full(
+    conn: &rusqlite::Connection,
+    sid: i64,
+    path: &str,
+    size: i64,
+    risk: &str,
+    module: &str,
+    category: &str,
+) -> i64 {
+    conn.execute(
+        "INSERT INTO cleanup_item
+         (session_id, module_code, category, path, size_bytes, risk_level, description)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'desc')",
+        rusqlite::params![sid, module, category, path, size, risk],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
 #[test]
 fn execute_items_deletes_real_files() {
     let (dir, conn, sid) = setup();
@@ -221,4 +240,65 @@ fn execute_items_idempotent_on_already_deleted() {
         )
         .unwrap();
     assert_eq!(n_success, 2);
+}
+
+/// issue #53：`dry_run_snapshot` 必须记录完整待删清单（路径/大小/风险/模块），
+/// 而不是只写一串 item_ids。
+#[test]
+fn execute_items_writes_full_dry_run_snapshot() {
+    let (dir, conn, sid) = setup();
+    let f1 = dir.path().join("snap_a.tmp");
+    let f2 = dir.path().join("snap_b.tmp");
+    std::fs::write(&f1, vec![0u8; 100]).unwrap();
+    std::fs::write(&f2, vec![0u8; 200]).unwrap();
+    let id1 = insert_item_full(
+        &conn,
+        sid,
+        f1.to_str().unwrap(),
+        100,
+        "L1",
+        "temp",
+        "user_temp",
+    );
+    let id2 = insert_item_full(
+        &conn,
+        sid,
+        f2.to_str().unwrap(),
+        200,
+        "L2",
+        "windows_temp",
+        "windows_temp",
+    );
+
+    // 故意带一个不存在的 id：快照只记录真实存在的待删条目，不 panic。
+    let summary = execute_items(&[id1, id2, 999_999], &conn, &[], |_id, _task_id| {
+        Box::new(FsDeleter)
+    });
+    assert_eq!(summary.deleted_count, 2);
+
+    let raw: String = conn
+        .query_row(
+            "SELECT dry_run_snapshot FROM cleanup_task ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&raw).expect("snapshot 应为合法 JSON");
+    assert_eq!(snapshot["source"], "cleanup_execute");
+    assert_eq!(snapshot["totalItems"], 2);
+    assert_eq!(snapshot["totalBytes"], 300);
+
+    let items = snapshot["items"].as_array().expect("items 应为数组");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["itemId"], id1);
+    assert_eq!(items[0]["path"], f1.to_str().unwrap());
+    assert_eq!(items[0]["sizeBytes"], 100);
+    assert_eq!(items[0]["riskLevel"], "L1");
+    assert_eq!(items[0]["moduleCode"], "temp");
+    assert_eq!(items[0]["category"], "user_temp");
+    assert_eq!(items[1]["itemId"], id2);
+    assert_eq!(items[1]["path"], f2.to_str().unwrap());
+    assert_eq!(items[1]["sizeBytes"], 200);
+    assert_eq!(items[1]["riskLevel"], "L2");
+    assert_eq!(items[1]["moduleCode"], "windows_temp");
 }
