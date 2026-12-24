@@ -73,6 +73,91 @@ fn blocks_personal_music() {
     assert_eq!(reason, Some(builtin(BuiltinRedlineReason::L3PersonalDir)));
 }
 
+// ---------- issue #52：OneDrive / Known Folder 重定向个人目录 ----------
+
+#[test]
+fn blocks_onedrive_desktop() {
+    let (allowed, reason) =
+        last_denial(one(r"C:\Users\alice\OneDrive\Desktop\secret.docx"), vec![]);
+    assert!(!allowed);
+    assert_eq!(reason, Some(builtin(BuiltinRedlineReason::L3PersonalDir)));
+}
+
+#[test]
+fn blocks_onedrive_org_documents() {
+    let (allowed, reason) = last_denial(
+        one(r"C:\Users\alice\OneDrive - Contoso\Documents\tax.pdf"),
+        vec![],
+    );
+    assert!(!allowed);
+    assert_eq!(reason, Some(builtin(BuiltinRedlineReason::L3PersonalDir)));
+}
+
+#[test]
+fn blocks_onedrive_chinese_alias() {
+    let (allowed, reason) = last_denial(
+        one(r"C:\Users\alice\OneDrive - 组织\文档\合同.docx"),
+        vec![],
+    );
+    assert!(!allowed);
+    assert_eq!(reason, Some(builtin(BuiltinRedlineReason::L3PersonalDir)));
+}
+
+#[test]
+fn blocks_onedrive_short_name_83() {
+    let (allowed, reason) = last_denial(one(r"C:\Users\alice\ONEDRI~1\DOCUME~1\tax.pdf"), vec![]);
+    assert!(!allowed);
+    assert_eq!(reason, Some(builtin(BuiltinRedlineReason::L3PersonalDir)));
+}
+
+#[test]
+fn blocks_onedrive_root_file() {
+    let (allowed, reason) = last_denial(one(r"C:\Users\alice\OneDrive\notes.txt"), vec![]);
+    assert!(!allowed);
+    assert_eq!(reason, Some(builtin(BuiltinRedlineReason::L3PersonalDir)));
+}
+
+#[cfg(windows)]
+#[test]
+fn blocks_junction_redirected_to_onedrive_personal_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("OneDrive - Contoso").join("Documents");
+    std::fs::create_dir_all(&target).unwrap();
+    let secret = target.join("secret.docx");
+    std::fs::write(&secret, b"secret").unwrap();
+    let link = dir.path().join("jlink");
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("mklink /J");
+    assert!(
+        out.status.success(),
+        "mklink 输出: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let link_file = link.join("secret.docx").to_string_lossy().to_string();
+    let req = ExecuteRequest {
+        paths: vec![link_file],
+        actions: vec![],
+    };
+    let deleter = NoopDeleter::default();
+    match execute(&req, &deleter).expect("no error") {
+        ExecuteOutcome::Allowed { .. } => panic!("junction 指向 OneDrive 个人目录必须被拒"),
+        ExecuteOutcome::Rejected { decisions, code } => {
+            assert_eq!(code, REJECT_CODE);
+            assert_eq!(
+                decisions[0].denial_reason,
+                Some(builtin(BuiltinRedlineReason::L3PersonalDir))
+            );
+        }
+    }
+    assert!(deleter.recorded().is_empty(), "被拒时不得调用 Deleter");
+    assert!(secret.exists(), "个人文件不得被删除");
+}
+
 #[test]
 fn blocks_browser_user_data() {
     let (allowed, reason) = last_denial(
@@ -199,6 +284,15 @@ fn allows_windows_temp_log() {
 #[test]
 fn allows_user_appdata_local_temp() {
     let (allowed, _) = last_denial(one(r"C:\Users\alice\AppData\Local\Temp\foo.tmp"), vec![]);
+    assert!(allowed);
+}
+
+#[test]
+fn allows_onedrive_app_data_cache() {
+    let (allowed, _) = last_denial(
+        one(r"C:\Users\alice\AppData\Local\Microsoft\OneDrive\cache\data.bin"),
+        vec![],
+    );
     assert!(allowed);
 }
 

@@ -8,6 +8,12 @@
 > 本文件自 **v0.1.6** 起启用，更早版本（v0.1.0 ~ v0.1.5）未回溯补录，
 > 历史以 `docs/PROJECT_STATE.md` 的「变更轨迹」段与 `tasks/` 目录为准。
 
+## [Unreleased]
+
+### 修复
+
+- **L3 个人目录红线绕过**（#52）：白名单识别 `OneDrive` / `OneDrive - <组织>` 等 Known Folder 重定向个人目录（含中文别名、8.3 短名、junction 真实路径），并基于 `SHGetKnownFolderPath` 解析当前用户实际个人目录；`AppData\Local\Temp` 等合法缓存不受影响。
+
 ## [0.6.0] - 2026-11-13
 
 > 版本线：v0.6.0 = PRD 全闭环 + 安全加固 + 体验深化 + 工程化清理 + P2 长尾 + 文档合规（task-086，29 项打包）。
