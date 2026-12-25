@@ -59,6 +59,13 @@ fn current_quota() -> u64 {
     QUOTA_BYTES.load(Ordering::SeqCst)
 }
 
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// 保险箱删除器：per-item 构造，持有该 item 的 DB 句柄与 box 根目录。
 pub struct SafeBoxDeleter<'conn> {
     box_dir: PathBuf,
@@ -86,60 +93,160 @@ impl<'conn> SafeBoxDeleter<'conn> {
                 |r| r.get(0),
             )
             .map_err(|e| format!("query safe_box sum: {e}"))?;
-        Ok(v as u64)
+        Ok(v.max(0) as u64)
     }
 
     /// 超容时按 `quarantined_at ASC` 永久剔除最旧文件，直到剩余空间足够放 `incoming`。
     ///
     /// 返回剔除后剩余总大小。
     pub fn enforce_quota(&self, incoming: u64) -> Result<u64, String> {
+        self.enforce_quota_for(incoming, "safe_box")
+    }
+
+    fn enforce_quota_for(&self, incoming: u64, target: &str) -> Result<u64, String> {
         let quota = current_quota();
         let mut usage = self.current_usage()?;
-        if usage + incoming <= quota {
+
+        // issue #54：单个条目本身就超过配额时，淘汰再多旧条目也放不下——
+        // 必须在动任何旧数据之前拒绝，绝不能把保险箱清空后仍然超限。
+        if incoming > quota {
+            self.write_quota_reject_audit(
+                incoming,
+                quota,
+                usage,
+                target,
+                "single_entry_exceeds_quota",
+            );
+            return Err(format!(
+                "SAFEBOX_QUOTA_EXCEEDED: 单个条目 {incoming} 字节超过保险箱配额 {quota} 字节，请先手动清理保险箱后再试"
+            ));
+        }
+
+        // incoming <= quota，因此 quota - incoming 不会下溢。
+        let max_existing_usage = quota - incoming;
+        if usage <= max_existing_usage {
             return Ok(usage);
         }
 
-        // 按时间最旧逐行剔除，直到够放新文件。
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, safe_rel_path FROM safe_box
-                 WHERE status='in_box' ORDER BY quarantined_at ASC",
-            )
-            .map_err(|e| format!("prepare evict stmt: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| format!("query evict rows: {e}"))?;
+        // 先收集候选行，避免边读游标边写 DB；排序键补 id 保证同秒条目稳定淘汰。
+        let candidates: Vec<(i64, String, String, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, original_path, safe_rel_path, size_bytes FROM safe_box
+                     WHERE status='in_box' ORDER BY quarantined_at ASC, id ASC",
+                )
+                .map_err(|e| format!("prepare evict stmt: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?))
+                })
+                .map_err(|e| format!("query evict rows: {e}"))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| format!("iter evict row: {e}"))?
+        };
 
-        let mut evicted_sizes: Vec<(i64, i64)> = Vec::new();
-        for row in rows {
-            if usage + incoming <= quota {
+        for (id, original_path, rel, size) in candidates {
+            if usage <= max_existing_usage {
                 break;
             }
-            let (id, rel) = row.map_err(|e| format!("iter evict row: {e}"))?;
             let path = self.box_dir.join(&rel);
             // 用 remove_entry 而不是 remove_file：保险箱里可能躺着整个目录
             // （残留扫描移入的），remove_file 对它必然失败。
             match remove_entry(&path) {
                 Ok(()) => {
-                    let size: i64 = self
-                        .conn
-                        .query_row("SELECT size_bytes FROM safe_box WHERE id=?1", [id], |r| {
-                            r.get(0)
-                        })
-                        .unwrap_or(0);
-                    let _ = self
-                        .conn
-                        .execute("UPDATE safe_box SET status='purged' WHERE id=?1", [id]);
-                    usage = usage.saturating_sub(size as u64);
-                    evicted_sizes.push((id, size));
+                    if let Err(e) = self.conn.execute(
+                        "UPDATE safe_box SET status='purged' WHERE id=?1 AND status='in_box'",
+                        [id],
+                    ) {
+                        return Err(format!("mark evicted safe_box id={id} purged: {e}"));
+                    }
+                    usage = usage.saturating_sub(size.max(0) as u64);
+                    // issue #54：每次淘汰逐条写审计，记录被淘汰文件、大小与原因。
+                    let detail = serde_json::json!({
+                        "safe_box_id": id,
+                        "safe_rel_path": rel,
+                        "size_bytes": size,
+                        "reason": "quota_fifo",
+                        "incoming_bytes": incoming,
+                        "quota_bytes": quota,
+                        "usage_after_bytes": usage,
+                    })
+                    .to_string();
+                    if let Err(e) = self.conn.execute(
+                        "INSERT INTO audit_log (ts, actor, action, target, detail, result)
+                         VALUES (?1, 'system', 'evict', ?2, ?3, 'success')",
+                        params![now_unix(), original_path, detail],
+                    ) {
+                        eprintln!("[safe_box] audit evict id={id} failed: {e}");
+                    }
                 }
-                Err(e) => return Err(format!("evict {path:?}: {e}")),
+                Err(e) => {
+                    let detail = serde_json::json!({
+                        "safe_box_id": id,
+                        "safe_rel_path": rel,
+                        "size_bytes": size,
+                        "reason": "quota_fifo",
+                        "incoming_bytes": incoming,
+                        "quota_bytes": quota,
+                        "err": e.to_string(),
+                    })
+                    .to_string();
+                    if let Err(ae) = self.conn.execute(
+                        "INSERT INTO audit_log (ts, actor, action, target, detail, result)
+                         VALUES (?1, 'system', 'evict', ?2, ?3, 'fail')",
+                        params![now_unix(), original_path, detail],
+                    ) {
+                        eprintln!("[safe_box] audit evict fail id={id} failed: {ae}");
+                    }
+                    return Err(format!("evict {path:?}: {e}"));
+                }
             }
         }
 
-        let _ = evicted_sizes;
+        if usage > max_existing_usage {
+            // 兜底：淘汰全部候选后仍放不下（例如 DB 统计与实际记录不一致）。
+            self.write_quota_reject_audit(
+                incoming,
+                quota,
+                usage,
+                target,
+                "insufficient_after_eviction",
+            );
+            return Err(format!(
+                "SAFEBOX_FULL: 保险箱空间不足且自动淘汰失败（在箱 {usage} 字节 + 新条目 {incoming} 字节 > 配额 {quota} 字节），请先手动清理保险箱后再试"
+            ));
+        }
         Ok(usage)
+    }
+
+    fn write_quota_reject_audit(
+        &self,
+        incoming: u64,
+        quota: u64,
+        usage: u64,
+        target: &str,
+        reason: &str,
+    ) {
+        let detail = serde_json::json!({
+            "incoming_bytes": incoming,
+            "quota_bytes": quota,
+            "usage_bytes": usage,
+            "reason": reason,
+        })
+        .to_string();
+        let audit_target = if target.is_empty() {
+            "safe_box"
+        } else {
+            target
+        };
+        if let Err(e) = self.conn.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, detail, result, denial_reason)
+             VALUES (?1, 'system', 'quota_reject', ?2, ?3, 'denied', 'SafeBoxQuotaExceeded')",
+            params![now_unix(), audit_target, detail],
+        ) {
+            eprintln!("[safe_box] audit quota_reject failed: {e}");
+        }
     }
 }
 
@@ -173,8 +280,8 @@ impl<'conn> Deleter for SafeBoxDeleter<'conn> {
         fs::create_dir_all(&self.box_dir)
             .map_err(|e| format!("create box_dir {:?}: {e}", self.box_dir))?;
 
-        // 2. quota
-        self.enforce_quota(size)?;
+        // 2. quota（带真实目标路径，拒绝入箱时审计能定位到文件）
+        self.enforce_quota_for(size, src)?;
 
         // 3. 构造 box 文件名：<unix_ts>_<原始文件名>
         let ts = std::time::SystemTime::now()
@@ -251,6 +358,51 @@ impl<'conn> Deleter for SafeBoxDeleter<'conn> {
         //
         // `Ok(false)`（目录在移动前已不存在）对 delete_dir 的语义也是成功
         // ——幂等，不需要额外报错。
+        self.delete_file(p).map(|_| ())
+    }
+}
+
+/// issue #54：保险箱关闭时的直接永久删除器。
+///
+/// 只在用户明确关闭「启用保险箱」后用于手动清理：文件直接 `remove_file`、
+/// 目录递归 `remove_dir_all`，**不经过保险箱、不可恢复**。调用方
+/// （`execute_items_with_safebox(..., false, ...)`）会逐条写 `audit_log`，
+/// 并在 detail 里记录 `safebox_enabled=false`。后台自动清理禁止使用本删除器。
+pub struct PermanentDeleter;
+
+impl Deleter for PermanentDeleter {
+    fn delete_file(&self, p: &NormalizedPath) -> Result<bool, String> {
+        let path_str = p.normalized();
+        let path = Path::new(path_str);
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("stat {path_str}: {e}")),
+        };
+        let res = if meta.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => match crate::execute::error_kind::classify_io_error(&e) {
+                crate::execute::error_kind::DeleteFailureKind::SharingViolation => {
+                    Err(format!("FILE_IN_USE: {path_str}"))
+                }
+                crate::execute::error_kind::DeleteFailureKind::PermissionDenied => {
+                    Err(format!("PERMISSION_DENIED: {path_str}"))
+                }
+                crate::execute::error_kind::DeleteFailureKind::NotFound => Ok(false),
+                crate::execute::error_kind::DeleteFailureKind::Unknown => {
+                    Err(format!("remove {path_str}: {e}"))
+                }
+            },
+        }
+    }
+
+    fn delete_dir(&self, p: &NormalizedPath) -> Result<(), String> {
         self.delete_file(p).map(|_| ())
     }
 }

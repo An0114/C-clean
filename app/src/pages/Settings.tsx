@@ -55,6 +55,8 @@ interface Prefs {
   autoCleanL1Threshold: number;
   // task-084 B5：dev_cache 是否同时识别 Gradle/Maven 依赖缓存。默认关闭（fail-closed）。
   devCacheGradleMaven: boolean;
+  // issue #54：是否启用保险箱。默认开启；关闭后手动清理直接永久删除、自动清理跳过。
+  safeboxEnabled: boolean;
 }
 
 /** task-061：自动扫描间隔，与 `engine::prefs::{SCAN_HALF_HOUR, SCAN_HOURLY, SCAN_DAILY, SCAN_WEEKLY, SCAN_MONTHLY}` 对齐。 */
@@ -163,6 +165,8 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
     autoCleanL1Threshold: DEFAULT_AUTO_CLEAN_THRESHOLD,
     // task-084 B5：默认关闭（fail-closed）——删错要重下几百 MB 依赖。
     devCacheGradleMaven: false,
+    // issue #54：保险箱默认开启（fail-safe）。
+    safeboxEnabled: true,
   });
   const [prefsSaving, setPrefsSaving] = useState<boolean>(false);
   // task-058：白名单编辑框的原始文本（每行一个进程名），提交时才解析成数组。
@@ -276,6 +280,8 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
             : DEFAULT_AUTO_CLEAN_THRESHOLD,
         // task-084 B5：布尔 `Boolean()` 兜 null；缺行默认 false。
         devCacheGradleMaven: Boolean(p?.devCacheGradleMaven),
+        // issue #54：缺字段 / null 一律按开启处理（只有明确 false 才是关闭）。
+        safeboxEnabled: p?.safeboxEnabled !== false,
       });
         setWhitelistText(wl.join("\n"));
       } catch {
@@ -417,6 +423,36 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
       }
     },
     [savePrefs]
+  );
+
+  // issue #54：启用保险箱开关。关闭属高风险操作——必须先明确警告并确认，
+  // 否则用户可能在不知情的情况下失去「7 天内可恢复」的退路。
+  const onToggleSafebox = useCallback(
+    async (next: boolean) => {
+      if (
+        !next &&
+        !window.confirm(
+          "关闭保险箱后，之后的手动清理将直接永久删除文件，无法恢复" +
+            "（不再移入保险箱，也没有 7 天恢复期）。\n" +
+            "后台自动清理会因保险箱关闭而自动跳过，不会在无人值守时删除。\n" +
+            "残留目录清理仍强制经过保险箱，不受本开关影响。\n\n是否继续关闭？"
+        )
+      ) {
+        return;
+      }
+      const prev = prefs.safeboxEnabled;
+      setPrefs((p) => ({ ...p, safeboxEnabled: next }));
+      setPrefsSaving(true);
+      try {
+        await savePrefs({ safeboxEnabled: next });
+      } catch (e) {
+        setPrefs((p) => ({ ...p, safeboxEnabled: prev }));
+        setToast({ ok: false, text: `保存设置失败：${String(e)}` });
+      } finally {
+        setPrefsSaving(false);
+      }
+    },
+    [prefs.safeboxEnabled, savePrefs]
   );
 
   // task-084 B1：阈值保存（字节）。先把 MB 数值 ×1MB 落库。
@@ -985,6 +1021,66 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
         </div>
       </div>
 
+      {/* issue #54：启用保险箱。默认开启；关闭属高风险操作，必须二次确认并留审计。 */}
+      <h2 style={{ margin: "24px 0 12px", fontSize: 16 }}>保险箱</h2>
+      <div style={cardStyle}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <div style={{ fontSize: 13, color: "var(--text)", fontWeight: 600 }}>启用保险箱</div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.5 }}>
+              开启后，清理（含重试清理）会先把文件移入保险箱，7 天内可恢复。
+              保险箱上限 <b>5GB</b>：超出时按最旧优先自动淘汰并逐条写入审计日志；
+              单个超过 5GB 的条目会被拒绝并提示手动清理，保险箱绝不超限。默认开启。
+            </div>
+          </div>
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              cursor: prefsSaving ? "wait" : "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <input
+              type="checkbox"
+              aria-label="启用保险箱"
+              checked={prefs.safeboxEnabled}
+              disabled={prefsSaving}
+              onChange={(e) => onToggleSafebox(e.target.checked)}
+            />
+            <span style={{ fontSize: 12, color: "var(--text)" }}>
+              {prefs.safeboxEnabled ? "已开启" : "已关闭"}
+            </span>
+          </label>
+        </div>
+
+        {!prefs.safeboxEnabled && (
+          <div
+            role="alert"
+            style={{
+              marginTop: 12,
+              background: "#fef2f2",
+              border: "1px solid #fecaca",
+              color: "#b91c1c",
+              padding: "8px 10px",
+              borderRadius: 4,
+              fontSize: 12,
+              lineHeight: 1.6,
+            }}
+          >
+            <b>保险箱已关闭：</b>手动清理将直接永久删除文件，无法恢复（没有 7 天恢复期）；
+            后台自动清理会被跳过，不会在无人值守时删除任何文件。残留目录清理仍强制经过保险箱，
+            不受本开关影响。
+          </div>
+        )}
+
+        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 10, lineHeight: 1.6 }}>
+          7 天过期清理仅在应用运行期间执行：启动时立即补扫一次，之后每 6 小时检查一次。
+          应用未运行时不会删除任何内容，过期条目会在下次启动后清理。
+        </div>
+      </div>
+
       {/* task-061：自动扫描。MVP 只扫描 + 通知，**绝不自动删除**——安全第一。 */}
       <h2 style={{ margin: "24px 0 12px", fontSize: 16 }}>自动扫描</h2>
       <div style={cardStyle}>
@@ -1218,6 +1314,11 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
         {!prefs.autoScanEnabled && (
           <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 8 }}>
             自动清理依赖自动扫描，请先开启「定期在后台扫描」。
+          </div>
+        )}
+        {!prefs.safeboxEnabled && (
+          <div style={{ fontSize: 11, color: "#b91c1c", marginTop: 8 }}>
+            保险箱已关闭，自动清理会被跳过（不会在无人值守时永久删除）；请先在「保险箱」卡片中重新启用。
           </div>
         )}
       </div>

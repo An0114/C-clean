@@ -216,10 +216,33 @@ pub fn needs_restore_point(conn: &Connection, item_ids: &[i64]) -> Result<bool, 
 /// `task_id` 是本次调用刚写入的 `cleanup_task.id`（写失败时为 `-1`），
 /// 供 `SafeBoxDeleter` 落 `safe_box.source_task_id` —— 否则该列恒 NULL，
 /// 前端保险箱的 Session 下拉与「来源」列永远是空的。
+///
+/// issue #54：保留旧签名给 CLI / 既有调用方（默认走保险箱，`safebox_enabled=1`）。
+/// 需要按用户偏好记录真实开关状态的调用方使用 [`execute_items_with_safebox`]。
 pub fn execute_items<'a, F>(
     item_ids: &[i64],
     conn: &Connection,
     external_deny: &[String],
+    deleter_factory: F,
+) -> ExecuteSummary
+where
+    F: FnMut(i64, i64) -> Box<dyn Deleter + 'a>,
+{
+    execute_items_with_safebox(item_ids, conn, external_deny, true, deleter_factory)
+}
+
+/// issue #54：同 [`execute_items`]，额外显式传入本次执行是否启用保险箱。
+///
+/// `safebox_enabled` 会原样写入 `cleanup_task.safebox_enabled`（0/1），并写进每条
+/// `audit_log` 的 detail，确保任务记录与真实行为一致：
+/// - `true`：调用方注入 `SafeBoxDeleter`，移入保险箱；
+/// - `false`：调用方注入 [`crate::execute::safe_box::PermanentDeleter`]，直接永久删除
+///   （仅允许用户手动清理路径；后台自动清理在关闭保险箱时必须跳过）。
+pub fn execute_items_with_safebox<'a, F>(
+    item_ids: &[i64],
+    conn: &Connection,
+    external_deny: &[String],
+    safebox_enabled: bool,
     mut deleter_factory: F,
 ) -> ExecuteSummary
 where
@@ -248,8 +271,12 @@ where
         "INSERT INTO cleanup_task
          (session_id, started_at, finished_at, disk_before_bytes, disk_after_bytes,
           freed_bytes, success_count, fail_count, skip_count, dry_run_snapshot, safebox_enabled)
-         VALUES (NULL, ?1, ?1, 0, 0, 0, 0, 0, 0, ?2, 0)",
-        params![now, &dry_run_snapshot_json(conn, item_ids)],
+         VALUES (NULL, ?1, ?1, 0, 0, 0, 0, 0, 0, ?2, ?3)",
+        params![
+            now,
+            &dry_run_snapshot_json(conn, item_ids),
+            safebox_enabled as i64
+        ],
     ) {
         Ok(_) => conn.last_insert_rowid(),
         Err(e) => {
@@ -289,7 +316,17 @@ where
             Ok(np) => np,
             Err(_) => {
                 summary.fail += 1;
-                write_audit(conn, now, &path, id, 0, "denied", "PathTraversal", false);
+                write_audit(
+                    conn,
+                    now,
+                    &path,
+                    id,
+                    0,
+                    "denied",
+                    "PathTraversal",
+                    false,
+                    safebox_enabled,
+                );
                 results.push(ExecResult {
                     item_id: id,
                     path,
@@ -307,7 +344,17 @@ where
         //（如 AppData\Local 常是 junction，需正常穿越）。
         if is_symlink_or_junction(np.normalized()) {
             summary.fail += 1;
-            write_audit(conn, now, &path, id, 0, "denied", "SymlinkRefused", false);
+            write_audit(
+                conn,
+                now,
+                &path,
+                id,
+                0,
+                "denied",
+                "SymlinkRefused",
+                false,
+                safebox_enabled,
+            );
             results.push(ExecResult {
                 item_id: id,
                 path,
@@ -329,7 +376,17 @@ where
             Err(e) => {
                 summary.fail += 1;
                 let reason = format!("ResolveFailed({e})");
-                write_audit(conn, now, &path, id, 0, "denied", &reason, false);
+                write_audit(
+                    conn,
+                    now,
+                    &path,
+                    id,
+                    0,
+                    "denied",
+                    &reason,
+                    false,
+                    safebox_enabled,
+                );
                 results.push(ExecResult {
                     item_id: id,
                     path,
@@ -345,7 +402,17 @@ where
         if let Err(reason) = classify_with_external(&classify_target, external_deny) {
             let reason_str = format!("{reason:?}");
             summary.fail += 1;
-            write_audit(conn, now, &path, id, 0, "denied", &reason_str, false);
+            write_audit(
+                conn,
+                now,
+                &path,
+                id,
+                0,
+                "denied",
+                &reason_str,
+                false,
+                safebox_enabled,
+            );
             results.push(ExecResult {
                 item_id: id,
                 path,
@@ -370,7 +437,17 @@ where
             Ok(true) => {
                 summary.success += 1;
                 summary.freed_bytes += bytes_before as i64;
-                write_audit(conn, now, &path, id, bytes_before, "success", "", false);
+                write_audit(
+                    conn,
+                    now,
+                    &path,
+                    id,
+                    bytes_before,
+                    "success",
+                    "",
+                    false,
+                    safebox_enabled,
+                );
                 results.push(ExecResult {
                     item_id: id,
                     path,
@@ -385,7 +462,17 @@ where
             // 幂等成功，但**没有**产生任何释放量 —— 单列计数，不算失败。
             Ok(false) => {
                 summary.already_gone += 1;
-                write_audit(conn, now, &path, id, 0, "success", "", true);
+                write_audit(
+                    conn,
+                    now,
+                    &path,
+                    id,
+                    0,
+                    "success",
+                    "",
+                    true,
+                    safebox_enabled,
+                );
                 results.push(ExecResult {
                     item_id: id,
                     path,
@@ -422,7 +509,17 @@ where
                 } else {
                     (e.clone(), Vec::new())
                 };
-                write_audit(conn, now, &path, id, bytes_before, "fail", &detail, false);
+                write_audit(
+                    conn,
+                    now,
+                    &path,
+                    id,
+                    bytes_before,
+                    "fail",
+                    &detail,
+                    false,
+                    safebox_enabled,
+                );
                 results.push(ExecResult {
                     item_id: id,
                     path,
@@ -508,6 +605,7 @@ fn now_unix() -> i64 {
 ///
 /// task-052 G5：新增 `already_gone` 参数，写进 detail JSON 便于事后取证
 /// （同一 result='success' 下区分「真删了 N 字节」和「本来就不存在」）。
+/// issue #54：新增 `safebox_enabled` 参数，明确本次是移入保险箱还是直接永久删除。
 ///
 /// 参数虽多但都是审计行的扁平字段，包成结构体反而增加 6 个调用点的噪音；
 /// 与 `delete.rs::push_rejected` 的处理保持一致，显式 allow。
@@ -521,11 +619,13 @@ fn write_audit(
     result: &str,
     denial_or_err: &str,
     already_gone: bool,
+    safebox_enabled: bool,
 ) {
     let detail = serde_json::json!({
         "item_id": item_id,
         "bytes_freed": bytes,
         "already_gone": already_gone,
+        "safebox_enabled": safebox_enabled,
         "err": if result == "fail" { Some(denial_or_err) } else { None },
     })
     .to_string();
