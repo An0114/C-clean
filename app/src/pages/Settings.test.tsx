@@ -29,6 +29,8 @@ const DEFAULT_EXTRA_PREFS = {
   // task-086 1.2：自动清理默认阈值改为 5GB，与 Settings.tsx / engine::prefs 对齐。
   autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
   devCacheGradleMaven: false,
+  // issue #54：保险箱默认开启（缺字段 / null 也按开启处理）。
+  safeboxEnabled: true,
 };
 
 function makeUpdate(version = "0.1.7") {
@@ -168,10 +170,10 @@ describe("Settings 行为偏好（task-057）", () => {
     }) as never);
 
     render(<Settings />);
-    // 文案「已开启」应出现
-    expect(await screen.findByText("已开启")).toBeInTheDocument();
     const cb = screen.getAllByRole("checkbox")[0] as HTMLInputElement;
-    expect(cb.checked).toBe(true);
+    await waitFor(() => expect(cb.checked).toBe(true));
+    // 文案「已开启」应出现（自动重启 + 保险箱默认开启，可能有多处）
+    expect(screen.getAllByText("已开启").length).toBeGreaterThanOrEqual(1);
   });
 
   it("默认 false：get_prefs 返回 false 时勾选框不勾；切换时调 set_prefs", async () => {
@@ -213,6 +215,189 @@ describe("Settings 行为偏好（task-057）", () => {
     expect(setPrefsPayload).toEqual({
       prefs: { autoRestartOnClose: true, restartWhitelist: [], theme: "system", autoScanEnabled: false, autoScanInterval: "daily", ...DEFAULT_EXTRA_PREFS },
     });
+  });
+});
+
+// issue #54：启用保险箱开关（默认开启 + 关闭前强确认 + 警告 + 全量提交）
+describe("Settings 保险箱开关（issue #54）", () => {
+  function mockSafeboxPrefs(opts: {
+    safeboxEnabled?: boolean;
+    onSet?: (args: unknown) => unknown;
+    failSet?: boolean;
+  }) {
+    mockedInvoke.mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd === "rules_check_update") {
+        return Promise.resolve(
+          ok({
+            status: "upToDate",
+            localVersion: "1.0.0",
+            localSha256: "a".repeat(64),
+            remoteVersion: "1.0.0",
+            remoteSha256: "a".repeat(64),
+            message: "ok",
+          })
+        );
+      }
+      if (cmd === "rules_has_backup") return Promise.resolve(ok(false));
+      if (cmd === "get_prefs") {
+        return Promise.resolve(
+          ok({
+            autoRestartOnClose: false,
+            restartWhitelist: [],
+            theme: "system",
+            autoScanEnabled: false,
+            autoScanInterval: "daily",
+            autoCleanL1: false,
+            autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
+            devCacheGradleMaven: false,
+            ...(opts.safeboxEnabled === undefined
+              ? {}
+              : { safeboxEnabled: opts.safeboxEnabled }),
+          })
+        );
+      }
+      if (cmd === "set_prefs") {
+        if (opts.failSet) return Promise.reject(new Error("写库失败"));
+        return Promise.resolve(
+          ok(opts.onSet ? opts.onSet(args) : (args as { prefs: unknown }).prefs)
+        );
+      }
+      return Promise.resolve(ok(null));
+    }) as never);
+  }
+
+  it("缺 safeboxEnabled 时默认开启，并展示 7 天过期清理边界提示", async () => {
+    mockSafeboxPrefs({});
+
+    render(<Settings />);
+    const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+    await waitFor(() => expect(cb.checked).toBe(true));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/7 天过期清理仅在应用运行期间执行/)).toBeInTheDocument();
+    expect(screen.getByText(/应用未运行时不会删除任何内容/)).toBeInTheDocument();
+  });
+
+  it("后端返回关闭：不勾选，展示高风险警告和自动清理跳过提示", async () => {
+    mockSafeboxPrefs({ safeboxEnabled: false });
+
+    render(<Settings />);
+    const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+    await waitFor(() => expect(cb.checked).toBe(false));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("保险箱已关闭");
+    expect(alert.textContent).toContain("直接永久删除");
+    expect(alert.textContent).toContain("后台自动清理会被跳过");
+    expect(
+      screen.getByText(/自动清理会被跳过（不会在无人值守时永久删除）/)
+    ).toBeInTheDocument();
+  });
+
+  it("关闭前必须确认：取消则不发 set_prefs 且保持开启", async () => {
+    let payload: unknown = null;
+    mockSafeboxPrefs({
+      safeboxEnabled: true,
+      onSet: (args) => {
+        payload = args;
+        return null;
+      },
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(true));
+
+      fireEvent.click(cb);
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(String(confirmSpy.mock.calls[0][0])).toContain("永久删除");
+      expect(payload).toBeNull();
+      expect(cb.checked).toBe(true);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("确认关闭后提交 set_prefs 全量字段并展示警告", async () => {
+    let payload: unknown = null;
+    mockSafeboxPrefs({
+      safeboxEnabled: true,
+      onSet: (args) => {
+        payload = args;
+        return null;
+      },
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(true));
+
+      fireEvent.click(cb);
+      await waitFor(() => expect(payload).not.toBeNull());
+      expect(payload).toEqual({
+        prefs: {
+          autoRestartOnClose: false,
+          restartWhitelist: [],
+          theme: "system",
+          autoScanEnabled: false,
+          autoScanInterval: "daily",
+          autoCleanL1: false,
+          autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
+          devCacheGradleMaven: false,
+          safeboxEnabled: false,
+        },
+      });
+      await waitFor(() => expect(cb.checked).toBe(false));
+      expect(screen.getByRole("alert").textContent).toContain("保险箱已关闭");
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("重新开启不需要确认，提交 safeboxEnabled=true 并隐藏警告", async () => {
+    let payload: unknown = null;
+    mockSafeboxPrefs({
+      safeboxEnabled: false,
+      onSet: (args) => {
+        payload = args;
+        return null;
+      },
+    });
+    const confirmSpy = vi.spyOn(window, "confirm");
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(false));
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+
+      fireEvent.click(cb);
+      await waitFor(() => expect(payload).not.toBeNull());
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(
+        (payload as { prefs: { safeboxEnabled: boolean } }).prefs.safeboxEnabled
+      ).toBe(true);
+      await waitFor(() => expect(cb.checked).toBe(true));
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("写入失败时回滚开关并提示", async () => {
+    mockSafeboxPrefs({ safeboxEnabled: true, failSet: true });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(true));
+
+      fireEvent.click(cb);
+      await waitFor(() => expect(cb.checked).toBe(true));
+      expect(await screen.findByText(/保存设置失败/)).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });
 
@@ -636,8 +821,10 @@ describe("Settings 开机自启（task-062）", () => {
     // 请求 true，后端回读 false → 最终必须回到不勾
     await waitFor(() => expect(box.checked).toBe(false));
     // 「已关闭」在页面上有多处（自动重启 / 自动扫描 / 开机自启），不能按唯一文本查。
-    // 真正的判据是：没有任何开关处于「已开启」（本用例里三个开关都该是关的）。
-    expect(screen.queryByText("已开启")).toBeNull();
+    // 保险箱默认开启，与自启无关；真正的判据是：除保险箱外没有任何开关被勾选。
+    const allBoxes = screen.getAllByRole("checkbox") as HTMLInputElement[];
+    expect(allBoxes.filter((b) => b.checked)).toHaveLength(1);
+    expect(screen.getByLabelText("启用保险箱")).toBeChecked();
   });
 
   it("说明开关状态存在注册表哪里（用户能自己去任务管理器核对）", async () => {

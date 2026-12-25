@@ -539,22 +539,39 @@ pub async fn cleanup_execute(
         }
     }
 
-    let summary = engine::execute::executor::execute_items(
-        &item_ids,
-        &conn,
-        &external_deny,
-        // task-052 G3：把本次 cleanup_task.id 传下去，SafeBoxDeleter 才能写
-        // safe_box.source_task_id（原写死 None → 该列恒 NULL，前端 Session 下拉/来源列全空）。
-        // task_id < 0 表示 cleanup_task 插入失败，此时仍落 NULL，不写脏值。
-        |_item_id, task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
-            let source = if task_id >= 0 { Some(task_id) } else { None };
-            Box::new(engine::execute::safe_box::SafeBoxDeleter::new(
-                &paths.box_dir,
-                &conn,
-                source,
-            ))
-        },
-    );
+    // issue #54：按用户偏好决定本次手动清理是否走保险箱，并把真实开关写入
+    // cleanup_task.safebox_enabled。关闭保险箱 = 明确警告后的直接永久删除。
+    let safebox_enabled = engine::prefs::get_safebox_enabled(&conn);
+    let summary = if safebox_enabled {
+        engine::execute::executor::execute_items_with_safebox(
+            &item_ids,
+            &conn,
+            &external_deny,
+            true,
+            // task-052 G3：把本次 cleanup_task.id 传下去，SafeBoxDeleter 才能写
+            // safe_box.source_task_id（原写死 None → 该列恒 NULL，前端 Session 下拉/来源列全空）。
+            // task_id < 0 表示 cleanup_task 插入失败，此时仍落 NULL，不写脏值。
+            |_item_id, task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
+                let source = if task_id >= 0 { Some(task_id) } else { None };
+                Box::new(engine::execute::safe_box::SafeBoxDeleter::new(
+                    &paths.box_dir,
+                    &conn,
+                    source,
+                ))
+            },
+        )
+    } else {
+        eprintln!("[cleanup_execute] 保险箱已关闭：按用户设置直接永久删除并逐条写审计");
+        engine::execute::executor::execute_items_with_safebox(
+            &item_ids,
+            &conn,
+            &external_deny,
+            false,
+            |_item_id, _task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
+                Box::new(engine::execute::safe_box::PermanentDeleter)
+            },
+        )
+    };
     Ok(Envelope::ok(summary))
 }
 
@@ -587,6 +604,8 @@ pub async fn cleanup_retry_locked(
     // task-058：白名单同一次读好一起捕获（空 = 不限制）。
     let auto_restart = engine::prefs::get_auto_restart(&conn);
     let restart_whitelist = engine::prefs::get_restart_whitelist(&conn);
+    // issue #54：重试清理同样遵循保险箱开关，并写入真实 safebox_enabled。
+    let safebox_enabled = engine::prefs::get_safebox_enabled(&conn);
 
     // 1. 只收集本次 item_ids 对应的路径（查不到跳过，不中断）。
     let mut targets: Vec<String> = Vec::with_capacity(item_ids.len());
@@ -655,20 +674,34 @@ pub async fn cleanup_retry_locked(
     .map_err(|e| format!("shutdown task failed: {e}"))?;
 
     // 3. 复用 cleanup_execute 的同一段删除编排（禁止第二套删除逻辑）。
-    let summary = engine::execute::executor::execute_items(
-        &item_ids,
-        &conn,
-        &external_deny,
-        // task-052 G3：与 cleanup_execute 保持一致，把本次 cleanup_task.id 传给 deleter。
-        |_item_id, task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
-            let source = if task_id >= 0 { Some(task_id) } else { None };
-            Box::new(engine::execute::safe_box::SafeBoxDeleter::new(
-                &paths.box_dir,
-                &conn,
-                source,
-            ))
-        },
-    );
+    let summary = if safebox_enabled {
+        engine::execute::executor::execute_items_with_safebox(
+            &item_ids,
+            &conn,
+            &external_deny,
+            true,
+            // task-052 G3：与 cleanup_execute 保持一致，把本次 cleanup_task.id 传给 deleter。
+            |_item_id, task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
+                let source = if task_id >= 0 { Some(task_id) } else { None };
+                Box::new(engine::execute::safe_box::SafeBoxDeleter::new(
+                    &paths.box_dir,
+                    &conn,
+                    source,
+                ))
+            },
+        )
+    } else {
+        eprintln!("[cleanup_retry_locked] 保险箱已关闭：按用户设置直接永久删除并逐条写审计");
+        engine::execute::executor::execute_items_with_safebox(
+            &item_ids,
+            &conn,
+            &external_deny,
+            false,
+            |_item_id, _task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
+                Box::new(engine::execute::safe_box::PermanentDeleter)
+            },
+        )
+    };
 
     Ok(Envelope::ok(engine::execute::locking::RetryLockedResp {
         shutdown,
@@ -1136,7 +1169,10 @@ pub async fn get_prefs(
     Ok(Envelope::ok(engine::prefs::Prefs::load(&conn)))
 }
 
-/// `set_prefs`：写用户偏好（task-057）。目前只支持 autoRestartOnClose 一个开关。
+/// `set_prefs`：写用户偏好（task-057）。整体覆盖写；任一字段失败即返回 INTERNAL。
+///
+/// issue #54：`safebox_enabled` 是高风险开关，切换时额外写一条 `safebox_toggle`
+/// 审计（包含旧值与新值），确保关闭保险箱不可被静默执行。
 #[tauri::command]
 pub async fn set_prefs(
     prefs: engine::prefs::Prefs,
@@ -1149,6 +1185,7 @@ pub async fn set_prefs(
             return Ok(Envelope::err(INTERNAL));
         }
     };
+    let safebox_before = engine::prefs::get_safebox_enabled(&conn);
     if let Err(e) = engine::prefs::set_auto_restart(&conn, prefs.auto_restart_on_close) {
         eprintln!("[set_prefs] write: {e}");
         return Ok(Envelope::err(INTERNAL));
@@ -1188,6 +1225,26 @@ pub async fn set_prefs(
     if let Err(e) = engine::prefs::set_dev_cache_gradle_maven(&conn, prefs.dev_cache_gradle_maven) {
         eprintln!("[set_prefs] write dev_cache_gradle_maven: {e}");
         return Ok(Envelope::err(INTERNAL));
+    }
+    // issue #54：启用保险箱。默认 true；关闭后手动清理直接永久删除、自动清理跳过。
+    if let Err(e) = engine::prefs::set_safebox_enabled(&conn, prefs.safebox_enabled) {
+        eprintln!("[set_prefs] write safebox_enabled: {e}");
+        return Ok(Envelope::err(INTERNAL));
+    }
+    // 开关发生变化时写审计：高风险操作不允许静默切换。
+    if prefs.safebox_enabled != safebox_before {
+        let detail = serde_json::json!({
+            "enabled": prefs.safebox_enabled,
+            "previous": safebox_before,
+        })
+        .to_string();
+        if let Err(e) = conn.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, detail, result)
+             VALUES (?1, 'user', 'safebox_toggle', 'prefs.safebox_enabled', ?2, 'success')",
+            engine::rusqlite::params![now_unix_secs() as i64, detail],
+        ) {
+            eprintln!("[set_prefs] audit safebox_toggle failed: {e}");
+        }
     }
     Ok(Envelope::ok(engine::prefs::Prefs::load(&conn)))
 }

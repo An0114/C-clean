@@ -125,6 +125,8 @@ struct AutoCleanOutcome {
     deleted_count: u64,
     /// 是否因「还原点创建失败」而跳过。区别于「未触发」——通知要如实告知用户原因。
     skipped_for_restore_point: bool,
+    /// issue #54：是否因「保险箱已关闭」而跳过。后台自动清理绝不在无人值守时永久删除。
+    skipped_for_safebox_disabled: bool,
 }
 
 impl AutoCleanOutcome {
@@ -134,6 +136,7 @@ impl AutoCleanOutcome {
             freed_bytes: 0,
             deleted_count: 0,
             skipped_for_restore_point: false,
+            skipped_for_safebox_disabled: false,
         }
     }
 
@@ -143,6 +146,37 @@ impl AutoCleanOutcome {
             ..Self::skipped()
         }
     }
+
+    fn safebox_skip() -> Self {
+        Self {
+            skipped_for_safebox_disabled: true,
+            ..Self::skipped()
+        }
+    }
+}
+
+/// issue #54：保险箱关闭时后台自动清理的跳过审计。
+fn record_safebox_disabled_skip(
+    conn: &engine::rusqlite::Connection,
+    session_id: i64,
+    item_count: usize,
+    estimated: i64,
+    threshold: i64,
+) -> Result<usize, String> {
+    let detail = serde_json::json!({
+        "reason": "safebox_disabled",
+        "session_id": session_id,
+        "item_count": item_count,
+        "estimated_bytes": estimated,
+        "threshold_bytes": threshold,
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO audit_log (ts, actor, action, target, detail, result, denial_reason, session_id)
+         VALUES (?1, 'system', 'auto_clean_skip', 'prefs.safebox_enabled', ?2, 'denied', 'SafeBoxDisabled', ?3)",
+        engine::rusqlite::params![unix_now(), detail, session_id],
+    )
+    .map_err(|e| format!("audit skip failed: {e}"))
 }
 
 /// 自动扫描完成后，若开启「自动清理 L1」，对本次 session 的 L1 安全项执行自动清理。
@@ -214,6 +248,18 @@ fn auto_clean_l1(app: &AppHandle, o: &ScanOutcome) -> AutoCleanOutcome {
         return AutoCleanOutcome::skipped();
     }
 
+    // issue #54：保险箱关闭时，后台自动清理必须跳过——绝不在用户不在场时直接永久删除。
+    // 写审计 + 通知，避免用户以为「开着自动清理却什么都没发生」。
+    if !engine::prefs::get_safebox_enabled(&conn) {
+        if let Err(e) =
+            record_safebox_disabled_skip(&conn, o.session_id, item_ids.len(), estimated, threshold)
+        {
+            eprintln!("[auto-clean] {e}");
+        }
+        eprintln!("[auto-clean] 保险箱已关闭，跳过自动清理（不在无人值守时永久删除）");
+        return AutoCleanOutcome::safebox_skip();
+    }
+
     // 自动清理同样建系统还原点（验收③）。找不到提权 exe / 建失败 → 本轮跳过。
     let Some(exe) = crate::commands::locate_elevation_exe(&paths) else {
         eprintln!("[auto-clean] 提权 exe 未找到，跳过自动清理");
@@ -255,12 +301,17 @@ fn auto_clean_l1(app: &AppHandle, o: &ScanOutcome) -> AutoCleanOutcome {
         freed_bytes: summary.bytes_freed_total,
         deleted_count: summary.deleted_count,
         skipped_for_restore_point: false,
+        skipped_for_safebox_disabled: false,
     }
 }
 
 /// 扫描完成后的统一收尾：执行自动清理（若开启）+ 生成给用户看的通知文案。
 fn post_scan(app: &AppHandle, o: &ScanOutcome) -> String {
     let outcome = auto_clean_l1(app, o);
+    post_scan_notice(o, &outcome)
+}
+
+fn post_scan_notice(o: &ScanOutcome, outcome: &AutoCleanOutcome) -> String {
     if outcome.cleaned {
         format!(
             "自动扫描完成：发现 {} 项可清理，已自动清理 L1 安全项 {} 项、约 {}（已移入保险箱）",
@@ -271,6 +322,11 @@ fn post_scan(app: &AppHandle, o: &ScanOutcome) -> String {
     } else if outcome.skipped_for_restore_point {
         format!(
             "发现 {} 项可清理，但自动清理因系统还原点创建失败被跳过，可打开应用手动清理",
+            o.items
+        )
+    } else if outcome.skipped_for_safebox_disabled {
+        format!(
+            "发现 {} 项可清理，但保险箱已被关闭，自动清理已跳过（不会在您不在场时永久删除）。如需自动清理，请在设置中重新启用保险箱或手动清理",
             o.items
         )
     } else {
@@ -423,7 +479,9 @@ fn emit_done(app: &AppHandle, items: i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::human_bytes;
+    use super::{
+        human_bytes, post_scan_notice, record_safebox_disabled_skip, AutoCleanOutcome, ScanOutcome,
+    };
 
     #[test]
     fn human_bytes_units() {
@@ -434,5 +492,92 @@ mod tests {
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
         // 负数兜底（不应出现，但不能 panic）
         assert_eq!(human_bytes(-1), "0 B");
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "cdisk-auto-scan-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ))
+    }
+
+    #[test]
+    fn safebox_disabled_skip_writes_audit_and_notice() {
+        let root = temp_root("safebox-skip");
+        let conn = engine::db::conn::open(&root).unwrap();
+        conn.execute(
+            "INSERT INTO scan_session (started_at, status, scope) VALUES (1000, 'running', 'auto')",
+            [],
+        )
+        .unwrap();
+        let session_id = conn.last_insert_rowid();
+
+        let written = record_safebox_disabled_skip(&conn, session_id, 3, 4096, 1024).unwrap();
+        assert_eq!(written, 1);
+
+        let (actor, action, target, detail, result, denial, sid): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT actor, action, target, detail, result, denial_reason, session_id
+                 FROM audit_log WHERE action = 'auto_clean_skip'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(actor, "system");
+        assert_eq!(action, "auto_clean_skip");
+        assert_eq!(target, "prefs.safebox_enabled");
+        assert_eq!(result, "denied");
+        assert_eq!(denial, "SafeBoxDisabled");
+        assert_eq!(sid, session_id);
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["reason"], "safebox_disabled");
+        assert_eq!(detail["session_id"], session_id);
+        assert_eq!(detail["item_count"], 3);
+        assert_eq!(detail["estimated_bytes"], 4096);
+        assert_eq!(detail["threshold_bytes"], 1024);
+
+        let outcome = AutoCleanOutcome::safebox_skip();
+        assert!(!outcome.cleaned);
+        assert!(outcome.skipped_for_safebox_disabled);
+        assert!(!outcome.skipped_for_restore_point);
+        let notice = post_scan_notice(
+            &ScanOutcome {
+                session_id,
+                items: 7,
+                bytes: 0,
+                ok: true,
+            },
+            &outcome,
+        );
+        assert!(notice.contains("保险箱已被关闭"));
+        assert!(notice.contains("不会在您不在场时永久删除"));
+        assert!(notice.contains("7 项"));
+        assert!(notice.contains("手动清理"));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

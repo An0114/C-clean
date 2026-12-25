@@ -34,6 +34,9 @@ pub const DEFAULT_AUTO_CLEAN_L1_THRESHOLD: i64 = 5 * 1024 * 1024 * 1024;
 const KEY_DEV_CACHE_GRADLE_MAVEN: &str = "prefs.dev_cache_gradle_maven";
 /// 上次自动扫描的时间戳（unix 秒）。**不暴露给前端**，只用于「是否到期」判断。
 const KEY_LAST_AUTO_SCAN_AT: &str = "prefs.last_auto_scan_at";
+/// issue #54：是否启用保险箱。**默认 true**——保险箱是误删后的恢复退路，
+/// 缺行 / 脏数据一律按开启处理，绝不因配置损坏静默关闭。
+const KEY_SAFEBOX_ENABLED: &str = "prefs.safebox_enabled";
 
 // ===================== task-061：自动扫描 =====================
 //
@@ -154,6 +157,22 @@ pub fn get_dev_cache_gradle_maven(conn: &Connection) -> bool {
 
 pub fn set_dev_cache_gradle_maven(conn: &Connection, on: bool) -> Result<(), String> {
     write_setting(conn, KEY_DEV_CACHE_GRADLE_MAVEN, if on { "1" } else { "0" })
+}
+
+// ===================== issue #54：启用保险箱 =====================
+
+/// 读「启用保险箱」开关。缺行 / 非法值 → true（默认开启，fail-safe）。
+///
+/// 只有明确写入 `"0"` 才视为关闭；`"1"` 或任何脏值都按开启处理，
+/// 避免手改数据库 / 升级异常导致保险箱被静默关闭。
+pub fn get_safebox_enabled(conn: &Connection) -> bool {
+    read_setting(conn, KEY_SAFEBOX_ENABLED)
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+pub fn set_safebox_enabled(conn: &Connection, on: bool) -> Result<(), String> {
+    write_setting(conn, KEY_SAFEBOX_ENABLED, if on { "1" } else { "0" })
 }
 
 /// 判断「现在是否该跑自动扫描」。
@@ -308,6 +327,10 @@ pub struct Prefs {
     /// 删错会触发重下几百 MB 依赖，必须显式开启。
     #[serde(default)]
     pub dev_cache_gradle_maven: bool,
+    /// issue #54：是否启用保险箱。默认 true；旧前端不传该字段时按开启处理，
+    /// 避免整体覆盖写把用户保险箱静默关掉，也保证缺省配置下仍可恢复。
+    #[serde(default = "default_safebox_enabled")]
+    pub safebox_enabled: bool,
 }
 
 /// `serde(default)` 的默认值：跟随系统。
@@ -323,6 +346,10 @@ fn default_auto_clean_l1_threshold() -> i64 {
     DEFAULT_AUTO_CLEAN_L1_THRESHOLD
 }
 
+fn default_safebox_enabled() -> bool {
+    true
+}
+
 impl Prefs {
     pub fn load(conn: &Connection) -> Self {
         Self {
@@ -334,6 +361,7 @@ impl Prefs {
             auto_clean_l1: get_auto_clean_l1(conn),
             auto_clean_l1_threshold: get_auto_clean_l1_threshold(conn),
             dev_cache_gradle_maven: get_dev_cache_gradle_maven(conn),
+            safebox_enabled: get_safebox_enabled(conn),
         }
     }
 }
@@ -950,5 +978,54 @@ mod tests {
             "脏数据必须 fail-closed 到 false"
         );
         assert!(!Prefs::load(&conn).dev_cache_gradle_maven);
+    }
+
+    // ============ issue #54：启用保险箱（默认开启） ============
+
+    #[test]
+    fn safebox_enabled_defaults_on() {
+        let (_dir, conn) = open_temp();
+        assert!(
+            get_safebox_enabled(&conn),
+            "缺行必须默认 true（保险箱是误删恢复退路，绝不静默关闭）"
+        );
+        assert!(Prefs::load(&conn).safebox_enabled);
+    }
+
+    #[test]
+    fn safebox_enabled_roundtrip_persists() {
+        let (_dir, conn) = open_temp();
+        set_safebox_enabled(&conn, false).unwrap();
+        assert!(!get_safebox_enabled(&conn));
+        assert!(!Prefs::load(&conn).safebox_enabled);
+        // 重开应用（再读一次）如实保留关闭状态
+        assert!(!get_safebox_enabled(&conn), "重开应用后开关必须保留");
+        set_safebox_enabled(&conn, true).unwrap();
+        assert!(get_safebox_enabled(&conn));
+        assert!(Prefs::load(&conn).safebox_enabled);
+    }
+
+    #[test]
+    fn safebox_enabled_illegal_value_falls_back_on() {
+        let (_dir, conn) = open_temp();
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('prefs.safebox_enabled', 'off', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            get_safebox_enabled(&conn),
+            "非法脏值必须按开启处理（fail-safe），只有明确 '0' 才是关闭"
+        );
+        assert!(Prefs::load(&conn).safebox_enabled);
+    }
+
+    #[test]
+    fn prefs_serde_defaults_safebox_enabled_on_when_field_missing() {
+        let p: Prefs = serde_json::from_str("{\"autoRestartOnClose\":false}").unwrap();
+        assert!(
+            p.safebox_enabled,
+            "旧前端不传 safeboxEnabled 时必须按开启处理，避免整体覆盖写静默关闭保险箱"
+        );
     }
 }
