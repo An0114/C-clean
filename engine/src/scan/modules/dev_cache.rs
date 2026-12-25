@@ -123,6 +123,13 @@ pub fn scan_at(local_app_data: &Path, app_data: &Path) -> Vec<ScanItem> {
 /// `Join-Path`）。Rust 侧是跳过该根、继续扫其余的——对正常 Windows 机器
 /// （这两个变量必然存在）两者结果相同，只在异常环境下 Rust 更稳。
 pub fn scan() -> Vec<ScanItem> {
+    scan_with_cancel(|| false)
+}
+
+pub fn scan_with_cancel<F>(mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let local_app_data = env_dir("LOCALAPPDATA");
     let app_data = env_dir("APPDATA");
 
@@ -136,16 +143,28 @@ pub fn scan() -> Vec<ScanItem> {
             (lad.join(r"pip\cache"), CATEGORY_PIP),
             (lad.join("pnpm-store"), CATEGORY_PNPM),
         ] {
-            out.extend(scan_dir(&dir, MODULE_CODE, category, RISK_L1));
+            if is_cancelled() {
+                break;
+            }
+            out.extend(super::scan_dir_with_cancel(
+                &dir,
+                MODULE_CODE,
+                category,
+                RISK_L1,
+                &mut is_cancelled,
+            ));
         }
     }
     if let Some(ad) = &app_data {
-        out.extend(scan_dir(
-            &ad.join("npm-cache"),
-            MODULE_CODE,
-            CATEGORY_NPM,
-            RISK_L1,
-        ));
+        if !is_cancelled() {
+            out.extend(super::scan_dir_with_cancel(
+                &ad.join("npm-cache"),
+                MODULE_CODE,
+                CATEGORY_NPM,
+                RISK_L1,
+                &mut is_cancelled,
+            ));
+        }
     }
     out
 }
@@ -163,18 +182,32 @@ pub fn scan_from_rules(rules: &CacheRules) -> Vec<ScanItem> {
 
 /// task-086 5.5：规则驱动 + 增量缓存（生产主入口）。
 pub fn scan_from_rules_cached(rules: &CacheRules, conn: &rusqlite::Connection) -> Vec<ScanItem> {
-    crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES)
-        .into_iter()
-        .flat_map(|r| {
-            crate::scan::cache::scan_dir_cached(
-                conn,
-                Path::new(&r.root),
-                MODULE_CODE,
-                &r.category,
-                r.risk_level,
-            )
-        })
-        .collect()
+    scan_from_rules_cached_with_cancel(rules, conn, || false)
+}
+
+pub fn scan_from_rules_cached_with_cancel<F>(
+    rules: &CacheRules,
+    conn: &rusqlite::Connection,
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
+    let mut out = Vec::new();
+    for r in crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES) {
+        if is_cancelled() {
+            break;
+        }
+        out.extend(crate::scan::cache::scan_dir_cached_with_cancel(
+            conn,
+            Path::new(&r.root),
+            MODULE_CODE,
+            &r.category,
+            r.risk_level,
+            &mut is_cancelled,
+        ));
+    }
+    out
 }
 
 /// task-084 B5：Gradle / Maven 依赖缓存扫描（独立开关，独立于 [`scan`]）。
@@ -204,10 +237,26 @@ pub fn gradle_maven_roots(user_profile: &Path) -> Vec<(PathBuf, &'static str)> {
 /// `%USERPROFILE%` 缺失/空白时跳过整类（与 [`scan`] 的「宁可少扫一类也不猜路径」
 /// 同一原则）。目录不存在是常态（没装 Gradle/Maven 的机器），[`scan_dir`] 返回空。
 pub fn scan_gradle_maven() -> Vec<ScanItem> {
+    scan_gradle_maven_with_cancel(|| false)
+}
+
+pub fn scan_gradle_maven_with_cancel<F>(mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     if let Some(home) = env_dir("USERPROFILE") {
         for (dir, category) in gradle_maven_roots(&home) {
-            out.extend(scan_dir(&dir, MODULE_CODE, category, RISK_L2));
+            if is_cancelled() {
+                break;
+            }
+            out.extend(super::scan_dir_with_cancel(
+                &dir,
+                MODULE_CODE,
+                category,
+                RISK_L2,
+                &mut is_cancelled,
+            ));
         }
     }
     out

@@ -61,9 +61,26 @@ pub const RISK_L2: i64 = 2;
 ///
 /// 顺序：先 `%TEMP%` 再 `%SystemRoot%\Temp`（与 ps1 的调用顺序一致）。
 pub fn scan() -> Vec<ScanItem> {
+    scan_with_cancel(|| false)
+}
+
+/// 同 [`scan`]，但在根目录之间与目录遍历内部检查取消标志。
+pub fn scan_with_cancel<F>(mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     for (root, category, risk) in scan_roots() {
-        out.extend(scan_dir(&root, category, risk));
+        if is_cancelled() {
+            break;
+        }
+        out.extend(super::scan_dir_with_cancel(
+            &root,
+            MODULE_CODE,
+            category,
+            risk,
+            &mut is_cancelled,
+        ));
     }
     out
 }
@@ -86,18 +103,32 @@ pub fn scan_from_rules(rules: &CacheRules) -> Vec<ScanItem> {
 /// 每个扫描根独立判断：根目录 `mtime` 未变则复用上次该根的条目清单。
 /// 近似与边界见 [`crate::scan::cache`] 模块文档。
 pub fn scan_from_rules_cached(rules: &CacheRules, conn: &rusqlite::Connection) -> Vec<ScanItem> {
-    crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES)
-        .into_iter()
-        .flat_map(|r| {
-            crate::scan::cache::scan_dir_cached(
-                conn,
-                Path::new(&r.root),
-                MODULE_CODE,
-                &r.category,
-                r.risk_level,
-            )
-        })
-        .collect()
+    scan_from_rules_cached_with_cancel(rules, conn, || false)
+}
+
+pub fn scan_from_rules_cached_with_cancel<F>(
+    rules: &CacheRules,
+    conn: &rusqlite::Connection,
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
+    let mut out = Vec::new();
+    for r in crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES) {
+        if is_cancelled() {
+            break;
+        }
+        out.extend(crate::scan::cache::scan_dir_cached_with_cancel(
+            conn,
+            Path::new(&r.root),
+            MODULE_CODE,
+            &r.category,
+            r.risk_level,
+            &mut is_cancelled,
+        ));
+    }
+    out
 }
 
 /// 目标目录表：`(路径, 类别键, 风险等级)`。

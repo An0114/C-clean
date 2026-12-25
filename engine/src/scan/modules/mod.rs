@@ -175,6 +175,20 @@ pub fn is_reparse_point(md: &std::fs::Metadata) -> bool {
 /// 文件系统返回顺序本身不保证，但排序让输出**确定**：单测能稳定断言、
 /// 「Rust vs ps1 抽样对比」也不会因为顺序不同而假失败。
 pub fn scan_dir(root: &Path, module_code: &str, category: &str, risk_level: i64) -> Vec<ScanItem> {
+    scan_dir_with_cancel(root, module_code, category, risk_level, || false)
+}
+
+/// Scan a directory while checking a caller supplied cancellation predicate.
+pub fn scan_dir_with_cancel<F>(
+    root: &Path,
+    module_code: &str,
+    category: &str,
+    risk_level: i64,
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     if !root.is_dir() {
         // 目录不存在是正常情况（用户没装那个浏览器 / 改过环境变量），不是错误。
@@ -183,6 +197,9 @@ pub fn scan_dir(root: &Path, module_code: &str, category: &str, risk_level: i64)
 
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if is_cancelled() {
+            break;
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) => {
@@ -193,11 +210,20 @@ pub fn scan_dir(root: &Path, module_code: &str, category: &str, risk_level: i64)
 
         let mut children: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
+            if is_cancelled() {
+                break;
+            }
             children.push(entry.path());
+        }
+        if is_cancelled() {
+            break;
         }
         children.sort();
 
         for child in children {
+            if is_cancelled() {
+                break;
+            }
             // symlink_metadata：**不跟随**链接。用 metadata() 会把链接解析成
             // 目标，判断不出它本身是 reparse point。
             let Ok(md) = std::fs::symlink_metadata(&child) else {

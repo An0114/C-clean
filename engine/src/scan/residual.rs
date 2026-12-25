@@ -158,36 +158,56 @@ const UNINSTALL_SUBKEY_WOW: &str =
 /// - `SystemComponent == 1`（微软约定：不在「程序和功能」里显示）；
 /// - `ParentKeyName` 存在（是某个程序下的子组件）。
 pub fn scan_registry_uninstall() -> Vec<UninstallEntry> {
+    scan_registry_uninstall_with_cancel(|| false)
+}
+
+/// 同 [`scan_registry_uninstall`]，但在根键之间和每个子键前检查取消标志。
+pub fn scan_registry_uninstall_with_cancel<F>(mut is_cancelled: F) -> Vec<UninstallEntry>
+where
+    F: FnMut() -> bool,
+{
     #[cfg(windows)]
     {
         let mut out = Vec::new();
-        out.extend(read_uninstall_root(
-            RegRoot::LocalMachine,
-            "HKLM",
-            UNINSTALL_SUBKEY,
-        ));
-        out.extend(read_uninstall_root(
-            RegRoot::LocalMachine,
-            "HKLM",
-            UNINSTALL_SUBKEY_WOW,
-        ));
-        out.extend(read_uninstall_root(
-            RegRoot::CurrentUser,
-            "HKCU",
-            UNINSTALL_SUBKEY,
-        ));
+        for (root, label, subkey) in [
+            (RegRoot::LocalMachine, "HKLM", UNINSTALL_SUBKEY),
+            (RegRoot::LocalMachine, "HKLM", UNINSTALL_SUBKEY_WOW),
+            (RegRoot::CurrentUser, "HKCU", UNINSTALL_SUBKEY),
+        ] {
+            if is_cancelled() {
+                break;
+            }
+            out.extend(read_uninstall_root_with_cancel(
+                root,
+                label,
+                subkey,
+                &mut is_cancelled,
+            ));
+        }
         out
     }
     #[cfg(not(windows))]
     {
+        let _ = &mut is_cancelled;
         Vec::new()
     }
 }
 
 #[cfg(windows)]
-fn read_uninstall_root(root: RegRoot, root_label: &str, subkey: &str) -> Vec<UninstallEntry> {
+fn read_uninstall_root_with_cancel<F>(
+    root: RegRoot,
+    root_label: &str,
+    subkey: &str,
+    is_cancelled: &mut F,
+) -> Vec<UninstallEntry>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     for sub in winreg::subkey_names(root, subkey) {
+        if is_cancelled() {
+            break;
+        }
         let full = format!(r"{subkey}\{sub}");
         let display_name = match winreg::string_value(root, &full, "DisplayName") {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
@@ -208,11 +228,6 @@ fn read_uninstall_root(root: RegRoot, root_label: &str, subkey: &str) -> Vec<Uni
         });
     }
     out
-}
-
-#[cfg(not(windows))]
-fn read_uninstall_root(_root: RegRoot, _root_label: &str, _subkey: &str) -> Vec<UninstallEntry> {
-    Vec::new()
 }
 
 /// 清理 `InstallLocation` 的常见脏数据：去引号、去尾部反斜杠、去环境变量。
@@ -380,11 +395,21 @@ pub fn should_skip_dir_name(name: &str) -> bool {
 
 /// 枚举一个根目录下的顶层子目录（跳过黑名单与 reparse point）。
 pub fn list_install_dirs(root: &Path) -> Vec<InstallDir> {
+    list_install_dirs_with_cancel(root, || false)
+}
+
+pub fn list_install_dirs_with_cancel<F>(root: &Path, mut is_cancelled: F) -> Vec<InstallDir>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
         return out;
     };
     for entry in entries.flatten() {
+        if is_cancelled() {
+            break;
+        }
         let Ok(ft) = entry.file_type() else { continue };
         // 不跟随 junction：AppData\Local 下一堆指向别处的链接，跟进去会重复计数
         if ft.is_symlink() || !ft.is_dir() {
@@ -540,12 +565,22 @@ pub fn cross_reference(
 
 /// 跑一次完整扫描：读注册表 → 枚举安装目录 → 交叉比对 → 统计大小。
 pub fn scan_all() -> ResidualReport {
+    scan_all_with_cancel(|| false)
+}
+
+pub fn scan_all_with_cancel<F>(mut is_cancelled: F) -> ResidualReport
+where
+    F: FnMut() -> bool,
+{
     let started = Instant::now();
-    let entries = scan_registry_uninstall();
+    let entries = scan_registry_uninstall_with_cancel(&mut is_cancelled);
 
     let mut dirs = Vec::new();
     for root in install_roots() {
-        dirs.extend(list_install_dirs(&root));
+        if is_cancelled() {
+            break;
+        }
+        dirs.extend(list_install_dirs_with_cancel(&root, &mut is_cancelled));
     }
     let dirs_scanned = dirs.len() as u64;
 
@@ -555,6 +590,11 @@ pub fn scan_all() -> ResidualReport {
     let mut size_truncated = false;
     let deadline = started + SIZE_BUDGET;
     for item in &mut file_items {
+        if is_cancelled() {
+            size_truncated = true;
+            item.note = "扫描已取消；此项大小未统计，已保留此前扫描结果".to_string();
+            continue;
+        }
         if Instant::now() >= deadline {
             size_truncated = true;
             item.note = "注册表里找不到对应的卸载项。**未统计大小**（超出统计预算）；\
@@ -562,7 +602,17 @@ pub fn scan_all() -> ResidualReport {
                 .to_string();
             continue;
         }
-        item.size_bytes = dir_total_bytes(Path::new(&item.path));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        item.size_bytes = crate::scan::big_files::dir_total_bytes_with_budget(
+            Path::new(&item.path),
+            remaining,
+            &mut is_cancelled,
+        );
+        if is_cancelled() {
+            size_truncated = true;
+            item.note = "扫描已取消；该目录大小可能未统计完整，已保留此前扫描结果".to_string();
+            continue;
+        }
     }
 
     // 大的排前面：用户最关心占空间的
