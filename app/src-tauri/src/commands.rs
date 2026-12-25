@@ -1198,6 +1198,16 @@ pub async fn set_prefs(
         eprintln!("[set_prefs] write: {e}");
         return Ok(Envelope::err(INTERNAL));
     }
+    if let Err(e) = engine::prefs::set_auto_check_app_updates(&conn, prefs.auto_check_app_updates) {
+        eprintln!("[set_prefs] write auto_check_app_updates: {e}");
+        return Ok(Envelope::err(INTERNAL));
+    }
+    if let Err(e) =
+        engine::prefs::set_auto_check_rules_updates(&conn, prefs.auto_check_rules_updates)
+    {
+        eprintln!("[set_prefs] write auto_check_rules_updates: {e}");
+        return Ok(Envelope::err(INTERNAL));
+    }
     // task-058：白名单与开关分开两个 key 存（开关是 bool、白名单是 JSON 数组），
     // 一起写成功才算保存成功；任一步失败都返回 INTERNAL 让前端回滚 UI。
     if let Err(e) = engine::prefs::set_restart_whitelist(&conn, &prefs.restart_whitelist) {
