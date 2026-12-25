@@ -112,9 +112,12 @@ pub fn validate_command(cmd: &str) -> Result<(), String> {
 /// 为什么放在 engine 而不是 Tauri 层：要写 `audit_log` 就得拿到 `Connection`，
 /// 而 `rusqlite::Connection` 不该跨 crate 出现在 app 侧的类型签名里。
 ///
-/// 返回系统分配的 sequence number。**任何失败都返回 Err**，由调用方决定
-/// 「是否让用户选择继续」——本函数不替用户做决定。
-pub fn ensure_restore_point(conn: &rusqlite::Connection, exe_path: &Path) -> Result<i64, String> {
+/// 返回还原点名称与系统分配的 sequence number。**任何失败都返回 Err**，由调用方
+/// 决定「是否让用户选择继续」——本函数不替用户做决定。
+pub fn ensure_restore_point(
+    conn: &rusqlite::Connection,
+    exe_path: &Path,
+) -> Result<crate::restore::RestorePointInfo, String> {
     let now = unix_secs();
     // task_id 传 0：真正的 cleanup_task 行要等 execute_items 才建，
     // 名称里的 `#0` 表示「本次清理（尚未分配 id）」。时间戳足以区分批次。
@@ -136,7 +139,10 @@ pub fn ensure_restore_point(conn: &rusqlite::Connection, exe_path: &Path) -> Res
         eprintln!("[ensure_restore_point] {e}");
     }
 
-    Ok(seq)
+    Ok(crate::restore::RestorePointInfo {
+        name,
+        sequence: seq,
+    })
 }
 
 /// 删除 HKLM Run 下的一个值（issue #56）。

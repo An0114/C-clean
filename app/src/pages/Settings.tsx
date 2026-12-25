@@ -60,6 +60,8 @@ interface Prefs {
   devCacheGradleMaven: boolean;
   // issue #54：是否启用保险箱。默认开启；关闭后手动清理直接永久删除、自动清理跳过。
   safeboxEnabled: boolean;
+  // issue #58：清理前是否自动创建系统还原点。默认开启（fail-safe）。
+  autoCreateRestorePoint: boolean;
 }
 
 /** task-061：自动扫描间隔，与 `engine::prefs::{SCAN_HALF_HOUR, SCAN_HOURLY, SCAN_DAILY, SCAN_WEEKLY, SCAN_MONTHLY}` 对齐。 */
@@ -172,6 +174,8 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
     devCacheGradleMaven: false,
     // issue #54：保险箱默认开启（fail-safe）。
     safeboxEnabled: true,
+    // issue #58：清理前自动创建系统还原点默认开启（fail-safe）。
+    autoCreateRestorePoint: true,
   });
   const [prefsSaving, setPrefsSaving] = useState<boolean>(false);
   // task-058：白名单编辑框的原始文本（每行一个进程名），提交时才解析成数组。
@@ -289,6 +293,8 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
         devCacheGradleMaven: Boolean(p?.devCacheGradleMaven),
         // issue #54：缺字段 / null 一律按开启处理（只有明确 false 才是关闭）。
         safeboxEnabled: p?.safeboxEnabled !== false,
+        // issue #58：缺字段 / null 一律按开启处理（只有明确 false 才是关闭）。
+        autoCreateRestorePoint: p?.autoCreateRestorePoint !== false,
       });
         setWhitelistText(wl.join("\n"));
       } catch {
@@ -492,6 +498,34 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
       }
     },
     [prefs.safeboxEnabled, savePrefs]
+  );
+
+  // issue #58：清理前自动创建系统还原点开关。关闭会失去系统级回滚退路，
+  // 必须先明确提示风险并确认；重新开启不需要确认。
+  const onToggleAutoCreateRestorePoint = useCallback(
+    async (next: boolean) => {
+      if (
+        !next &&
+        !window.confirm(
+          "关闭后，清理 L2 及以上风险项、删除注册表启动项和 WinSxS 清理前不会再创建系统还原点。\n" +
+            "若误改系统文件或注册表，将无法通过系统还原回滚（保险箱可恢复部分文件，但不能回滚系统状态）。\n\n是否继续关闭？"
+        )
+      ) {
+        return;
+      }
+      const prev = prefs.autoCreateRestorePoint;
+      setPrefs((p) => ({ ...p, autoCreateRestorePoint: next }));
+      setPrefsSaving(true);
+      try {
+        await savePrefs({ autoCreateRestorePoint: next });
+      } catch (e) {
+        setPrefs((p) => ({ ...p, autoCreateRestorePoint: prev }));
+        setToast({ ok: false, text: `保存设置失败：${String(e)}` });
+      } finally {
+        setPrefsSaving(false);
+      }
+    },
+    [prefs.autoCreateRestorePoint, savePrefs]
   );
 
   // task-084 B1：阈值保存（字节）。先把 MB 数值 ×1MB 落库。
@@ -1151,6 +1185,67 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
         <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 10, lineHeight: 1.6 }}>
           7 天过期清理仅在应用运行期间执行：启动时立即补扫一次，之后每 6 小时检查一次。
           应用未运行时不会删除任何内容，过期条目会在下次启动后清理。
+        </div>
+      </div>
+
+      {/* issue #58：清理前自动创建系统还原点。默认开启；关闭属高风险操作，必须二次确认。 */}
+      <h2 style={{ margin: "24px 0 12px", fontSize: 16 }}>系统还原</h2>
+      <div style={cardStyle}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <div style={{ fontSize: 13, color: "var(--text)", fontWeight: 600 }}>
+              清理前自动创建系统还原点
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.5 }}>
+              清理包含 L2 及以上风险项、删除注册表启动项或 WinSxS 清理前，会先创建系统还原点
+              （需管理员授权）。系统还原点始终至少保留最新一个，不会批量删除全部。默认开启。
+            </div>
+          </div>
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              cursor: prefsSaving ? "wait" : "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <input
+              type="checkbox"
+              aria-label="清理前自动创建系统还原点"
+              checked={prefs.autoCreateRestorePoint}
+              disabled={prefsSaving}
+              onChange={(e) => onToggleAutoCreateRestorePoint(e.target.checked)}
+            />
+            <span style={{ fontSize: 12, color: "var(--text)" }}>
+              {prefs.autoCreateRestorePoint ? "已开启" : "已关闭"}
+            </span>
+          </label>
+        </div>
+
+        {!prefs.autoCreateRestorePoint && (
+          <div
+            role="alert"
+            style={{
+              marginTop: 12,
+              background: "#fef2f2",
+              border: "1px solid #fecaca",
+              color: "#b91c1c",
+              padding: "8px 10px",
+              borderRadius: 4,
+              fontSize: 12,
+              lineHeight: 1.6,
+            }}
+          >
+            <b>系统还原点已关闭：</b>清理 L2 及以上风险项、删除注册表启动项或 WinSxS 清理时
+            不会先创建系统还原点。若误改系统文件或注册表，将无法通过系统还原回滚；保险箱仍可恢复
+            文件，但无法回滚注册表与系统状态。
+          </div>
+        )}
+
+        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 10, lineHeight: 1.6 }}>
+          还原点创建失败时默认中止操作，并询问是否在无还原点情况下继续；不会静默跳过。
+          保留策略始终至少保留最新一个还原点，禁止批量删除全部。
         </div>
       </div>
 

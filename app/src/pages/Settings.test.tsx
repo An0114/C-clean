@@ -33,6 +33,8 @@ const DEFAULT_EXTRA_PREFS = {
   devCacheGradleMaven: false,
   // issue #54：保险箱默认开启（缺字段 / null 也按开启处理）。
   safeboxEnabled: true,
+  // issue #58：清理前自动创建系统还原点默认开启（缺字段 / null 也按开启处理）。
+  autoCreateRestorePoint: true,
 };
 
 function makeUpdate(version = "0.1.7") {
@@ -416,6 +418,7 @@ describe("Settings 保险箱开关（issue #54）", () => {
           autoCheckAppUpdates: false,
           autoCheckRulesUpdates: false,
           safeboxEnabled: false,
+          autoCreateRestorePoint: true,
         },
       });
       await waitFor(() => expect(cb.checked).toBe(false));
@@ -460,6 +463,191 @@ describe("Settings 保险箱开关（issue #54）", () => {
     try {
       render(<Settings />);
       const cb = (await screen.findByLabelText("启用保险箱")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(true));
+
+      fireEvent.click(cb);
+      await waitFor(() => expect(cb.checked).toBe(true));
+      expect(await screen.findByText(/保存设置失败/)).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+});
+
+// issue #58：清理前自动创建系统还原点开关（默认开启 + 关闭前强确认 + 风险提示 + 全量提交）
+describe("Settings 系统还原点开关（issue #58）", () => {
+  function mockRestorePointPrefs(opts: {
+    autoCreateRestorePoint?: boolean;
+    onSet?: (args: unknown) => unknown;
+    failSet?: boolean;
+  }) {
+    mockedInvoke.mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd === "rules_check_update") {
+        return Promise.resolve(
+          ok({
+            status: "upToDate",
+            localVersion: "1.0.0",
+            localSha256: "a".repeat(64),
+            remoteVersion: "1.0.0",
+            remoteSha256: "a".repeat(64),
+            message: "ok",
+          })
+        );
+      }
+      if (cmd === "rules_has_backup") return Promise.resolve(ok(false));
+      if (cmd === "get_prefs") {
+        return Promise.resolve(
+          ok({
+            autoRestartOnClose: false,
+            restartWhitelist: [],
+            theme: "system",
+            autoScanEnabled: false,
+            autoScanInterval: "daily",
+            autoCleanL1: false,
+            autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
+            devCacheGradleMaven: false,
+            ...(opts.autoCreateRestorePoint === undefined
+              ? {}
+              : { autoCreateRestorePoint: opts.autoCreateRestorePoint }),
+          })
+        );
+      }
+      if (cmd === "set_prefs") {
+        if (opts.failSet) return Promise.reject(new Error("写库失败"));
+        return Promise.resolve(
+          ok(opts.onSet ? opts.onSet(args) : (args as { prefs: unknown }).prefs)
+        );
+      }
+      return Promise.resolve(ok(null));
+    }) as never);
+  }
+
+  it("缺字段时默认开启，并展示触发范围与保留最新策略", async () => {
+    mockRestorePointPrefs({});
+
+    render(<Settings />);
+    const cb = (await screen.findByLabelText("清理前自动创建系统还原点")) as HTMLInputElement;
+    await waitFor(() => expect(cb.checked).toBe(true));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/L2 及以上风险项、删除注册表启动项或 WinSxS 清理前/)).toBeInTheDocument();
+    expect(screen.getByText(/始终至少保留最新一个还原点/)).toBeInTheDocument();
+  });
+
+  it("后端返回关闭时不勾选，并展示高风险警告", async () => {
+    mockRestorePointPrefs({ autoCreateRestorePoint: false });
+
+    render(<Settings />);
+    const cb = (await screen.findByLabelText("清理前自动创建系统还原点")) as HTMLInputElement;
+    await waitFor(() => expect(cb.checked).toBe(false));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("系统还原点已关闭");
+    expect(alert.textContent).toContain("无法通过系统还原回滚");
+    expect(alert.textContent).toContain("无法回滚注册表与系统状态");
+  });
+
+  it("关闭前必须确认：取消则不发 set_prefs 且保持开启", async () => {
+    let payload: unknown = null;
+    mockRestorePointPrefs({
+      autoCreateRestorePoint: true,
+      onSet: (args) => {
+        payload = args;
+        return null;
+      },
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("清理前自动创建系统还原点")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(true));
+
+      fireEvent.click(cb);
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      const msg = String(confirmSpy.mock.calls[0][0]);
+      expect(msg).toContain("L2 及以上风险项");
+      expect(msg).toContain("无法通过系统还原回滚");
+      expect(payload).toBeNull();
+      expect(cb.checked).toBe(true);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("确认关闭后提交 set_prefs 全量字段并展示警告", async () => {
+    let payload: unknown = null;
+    mockRestorePointPrefs({
+      autoCreateRestorePoint: true,
+      onSet: (args) => {
+        payload = args;
+        return null;
+      },
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("清理前自动创建系统还原点")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(true));
+
+      fireEvent.click(cb);
+      await waitFor(() => expect(payload).not.toBeNull());
+      expect(payload).toEqual({
+        prefs: {
+          autoRestartOnClose: false,
+          restartWhitelist: [],
+          theme: "system",
+          autoScanEnabled: false,
+          autoScanInterval: "daily",
+          autoCleanL1: false,
+          autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
+          devCacheGradleMaven: false,
+          autoCheckAppUpdates: false,
+          autoCheckRulesUpdates: false,
+          safeboxEnabled: true,
+          autoCreateRestorePoint: false,
+        },
+      });
+      await waitFor(() => expect(cb.checked).toBe(false));
+      expect(screen.getByRole("alert").textContent).toContain("系统还原点已关闭");
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("重新开启不需要确认，提交 autoCreateRestorePoint=true 并隐藏警告", async () => {
+    let payload: unknown = null;
+    mockRestorePointPrefs({
+      autoCreateRestorePoint: false,
+      onSet: (args) => {
+        payload = args;
+        return null;
+      },
+    });
+    const confirmSpy = vi.spyOn(window, "confirm");
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("清理前自动创建系统还原点")) as HTMLInputElement;
+      await waitFor(() => expect(cb.checked).toBe(false));
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+
+      fireEvent.click(cb);
+      await waitFor(() => expect(payload).not.toBeNull());
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(
+        (payload as { prefs: { autoCreateRestorePoint: boolean } }).prefs.autoCreateRestorePoint
+      ).toBe(true);
+      await waitFor(() => expect(cb.checked).toBe(true));
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it("写入失败时回滚开关并提示", async () => {
+    mockRestorePointPrefs({ autoCreateRestorePoint: true, failSet: true });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Settings />);
+      const cb = (await screen.findByLabelText("清理前自动创建系统还原点")) as HTMLInputElement;
       await waitFor(() => expect(cb.checked).toBe(true));
 
       fireEvent.click(cb);
@@ -892,10 +1080,11 @@ describe("Settings 开机自启（task-062）", () => {
     // 请求 true，后端回读 false → 最终必须回到不勾
     await waitFor(() => expect(box.checked).toBe(false));
     // 「已关闭」在页面上有多处（自动重启 / 自动扫描 / 开机自启），不能按唯一文本查。
-    // 保险箱默认开启，与自启无关；真正的判据是：除保险箱外没有任何开关被勾选。
+    // 保险箱与系统还原点默认开启，均与自启无关；真正的判据是：除这两个默认项外没有开关被勾选。
     const allBoxes = screen.getAllByRole("checkbox") as HTMLInputElement[];
-    expect(allBoxes.filter((b) => b.checked)).toHaveLength(1);
+    expect(allBoxes.filter((b) => b.checked)).toHaveLength(2);
     expect(screen.getByLabelText("启用保险箱")).toBeChecked();
+    expect(screen.getByLabelText("清理前自动创建系统还原点")).toBeChecked();
   });
 
   it("说明开关状态存在注册表哪里（用户能自己去任务管理器核对）", async () => {

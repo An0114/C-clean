@@ -37,6 +37,9 @@ const KEY_LAST_AUTO_SCAN_AT: &str = "prefs.last_auto_scan_at";
 /// issue #54：是否启用保险箱。**默认 true**——保险箱是误删后的恢复退路，
 /// 缺行 / 脏数据一律按开启处理，绝不因配置损坏静默关闭。
 const KEY_SAFEBOX_ENABLED: &str = "prefs.safebox_enabled";
+/// issue #58：清理前是否自动创建系统还原点。**默认 true**——缺行 / 脏数据按开启处理，
+/// 只有明确写入 `"0"` 才视为用户主动关闭。
+const KEY_AUTO_CREATE_RESTORE_POINT: &str = "prefs.auto_create_restore_point";
 /// issue #57：启动时是否自动检查 GitHub Releases 应用更新。默认关闭，避免未明确同意时外联。
 const KEY_AUTO_CHECK_APP_UPDATES: &str = "prefs.auto_check_app_updates";
 /// issue #57：进入设置时是否自动检查规则库更新。默认关闭；手动检查不受影响。
@@ -205,6 +208,26 @@ pub fn set_safebox_enabled(conn: &Connection, on: bool) -> Result<(), String> {
     write_setting(conn, KEY_SAFEBOX_ENABLED, if on { "1" } else { "0" })
 }
 
+// ===================== issue #58：清理前自动创建系统还原点 =====================
+
+/// 读「清理前自动创建系统还原点」开关。缺行 / 脏数据 → true（fail-safe）。
+///
+/// 只有用户明确保存 `"0"` 才关闭；与保险箱开关一致，避免配置损坏或旧版本
+/// 升级时静默失去还原点退路。
+pub fn get_auto_create_restore_point(conn: &Connection) -> bool {
+    read_setting(conn, KEY_AUTO_CREATE_RESTORE_POINT)
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+pub fn set_auto_create_restore_point(conn: &Connection, on: bool) -> Result<(), String> {
+    write_setting(
+        conn,
+        KEY_AUTO_CREATE_RESTORE_POINT,
+        if on { "1" } else { "0" },
+    )
+}
+
 /// 判断「现在是否该跑自动扫描」。
 ///
 /// 抽成纯函数是为了单测：定时器只要每秒问它一次即可，时间来源由调用方传，
@@ -367,6 +390,10 @@ pub struct Prefs {
     /// 避免整体覆盖写把用户保险箱静默关掉，也保证缺省配置下仍可恢复。
     #[serde(default = "default_safebox_enabled")]
     pub safebox_enabled: bool,
+    /// issue #58：清理前是否自动创建系统还原点。默认 true；旧配置缺字段时
+    /// 按开启处理（fail-safe），避免覆盖写静默关闭还原点。
+    #[serde(default = "default_auto_create_restore_point")]
+    pub auto_create_restore_point: bool,
 }
 
 /// `serde(default)` 的默认值：跟随系统。
@@ -386,6 +413,10 @@ fn default_safebox_enabled() -> bool {
     true
 }
 
+fn default_auto_create_restore_point() -> bool {
+    true
+}
+
 impl Prefs {
     pub fn load(conn: &Connection) -> Self {
         Self {
@@ -400,6 +431,7 @@ impl Prefs {
             auto_clean_l1_threshold: get_auto_clean_l1_threshold(conn),
             dev_cache_gradle_maven: get_dev_cache_gradle_maven(conn),
             safebox_enabled: get_safebox_enabled(conn),
+            auto_create_restore_point: get_auto_create_restore_point(conn),
         }
     }
 }
@@ -560,6 +592,10 @@ mod tests {
         let (_dir, conn) = open_temp();
         let defaults = Prefs::load(&conn);
         assert!(defaults.safebox_enabled, "issue #54 默认开启行为必须保持");
+        assert!(
+            defaults.auto_create_restore_point,
+            "issue #58 默认开启行为必须保持"
+        );
         assert!(!defaults.auto_check_app_updates);
         assert!(!defaults.auto_check_rules_updates);
 
@@ -1106,5 +1142,57 @@ mod tests {
             p.safebox_enabled,
             "旧前端不传 safeboxEnabled 时必须按开启处理，避免整体覆盖写静默关闭保险箱"
         );
+    }
+
+    // ============ issue #58：清理前自动创建系统还原点（默认开启） ============
+
+    #[test]
+    fn auto_create_restore_point_defaults_on() {
+        let (_dir, conn) = open_temp();
+        assert!(
+            get_auto_create_restore_point(&conn),
+            "缺行必须默认 true（fail-safe，绝不静默失去还原点退路）"
+        );
+        assert!(Prefs::load(&conn).auto_create_restore_point);
+    }
+
+    #[test]
+    fn auto_create_restore_point_roundtrip_persists() {
+        let (_dir, conn) = open_temp();
+        set_auto_create_restore_point(&conn, false).unwrap();
+        assert!(!get_auto_create_restore_point(&conn));
+        assert!(!Prefs::load(&conn).auto_create_restore_point);
+        // 重开应用（再读一次）必须保留关闭状态
+        assert!(!get_auto_create_restore_point(&conn));
+        set_auto_create_restore_point(&conn, true).unwrap();
+        assert!(get_auto_create_restore_point(&conn));
+        assert!(Prefs::load(&conn).auto_create_restore_point);
+    }
+
+    #[test]
+    fn auto_create_restore_point_illegal_value_falls_back_on() {
+        let (_dir, conn) = open_temp();
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('prefs.auto_create_restore_point', 'off', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            get_auto_create_restore_point(&conn),
+            "非明确 '0' 的脏值必须按开启处理（fail-safe）"
+        );
+        assert!(Prefs::load(&conn).auto_create_restore_point);
+    }
+
+    #[test]
+    fn prefs_serde_defaults_auto_create_restore_point_on_when_field_missing() {
+        let p: Prefs = serde_json::from_str("{\"autoRestartOnClose\":false}").unwrap();
+        assert!(
+            p.auto_create_restore_point,
+            "旧配置缺 autoCreateRestorePoint 时必须默认开启"
+        );
+        assert!(p.safebox_enabled, "issue #54 默认行为不得回归");
+        assert!(!p.auto_check_app_updates, "issue #57 默认行为不得回归");
+        assert!(!p.auto_check_rules_updates, "issue #57 默认行为不得回归");
     }
 }

@@ -458,6 +458,50 @@ pub(crate) fn locate_elevation_exe(paths: &AppPaths) -> Option<std::path::PathBu
     None
 }
 
+/// issue #58：清理路径的统一还原点判定（开关 + L2+ 触发策略）。
+///
+/// 开关关闭时直接返回 [`engine::restore::RestorePointDecision::SkipByPreference`]，
+/// 不再查库；开关开启而查库失败时返回 Err，由
+/// [`cleanup_should_create_restore_point`] 按 fail-closed 处理。
+fn cleanup_restore_point_decision(
+    conn: &engine::rusqlite::Connection,
+    item_ids: &[i64],
+) -> Result<engine::restore::RestorePointDecision, String> {
+    let preference_enabled = engine::prefs::get_auto_create_restore_point(conn);
+    if !preference_enabled {
+        return Ok(engine::restore::RestorePointDecision::SkipByPreference);
+    }
+    let has_l2_or_above = engine::execute::executor::needs_restore_point(conn, item_ids)?;
+    Ok(engine::restore::decide_restore_point(
+        preference_enabled,
+        engine::restore::RestorePointTrigger::cleanup_items(has_l2_or_above),
+    ))
+}
+
+/// 将判定失败视为「需要还原点」（fail-closed）：查不清风险时不能裸奔清理。
+fn cleanup_should_create_restore_point(
+    conn: &engine::rusqlite::Connection,
+    item_ids: &[i64],
+) -> bool {
+    match cleanup_restore_point_decision(conn, item_ids) {
+        Ok(decision) => decision == engine::restore::RestorePointDecision::Create,
+        Err(e) => {
+            eprintln!("[restore_point] 判定查询失败，按需要处理（fail-closed）: {e}");
+            true
+        }
+    }
+}
+
+/// issue #58：注册表 Run 值删除的统一还原点判定（触发类型固定为 RegistryDelete）。
+fn registry_restore_point_decision(
+    conn: &engine::rusqlite::Connection,
+) -> engine::restore::RestorePointDecision {
+    engine::restore::decide_restore_point(
+        engine::prefs::get_auto_create_restore_point(conn),
+        engine::restore::RestorePointTrigger::RegistryDelete,
+    )
+}
+
 /// `cleanup.execute`：必须携带有效 DryRun 预演凭证，且用户确认 → 真删文件。
 ///
 /// issue #53：未经 `cleanup_dry_run`（或预演过期/选择变化/凭证已用）一律返回 2010，
@@ -513,49 +557,49 @@ pub async fn cleanup_execute(
         }
     };
 
-    // task-062：含 L2 风险项时，清理前必须建系统还原点。
-    //
-    // fail-closed：`needs_restore_point` 返回 Err（查库失败）时**按需要处理**，
-    // 不能因为查不清就裸奔清理。
-    if skip_restore_point != Some(true) {
-        let need = engine::execute::executor::needs_restore_point(&conn, &item_ids);
-        match need {
-            Ok(false) => {}
-            Ok(true) | Err(_) => {
-                let exe = match locate_elevation_exe(&paths) {
-                    Some(p) => p,
-                    None => {
-                        eprintln!("[cleanup_execute] 提权 exe 未找到");
-                        if let Ok(mut gate) = dry_run_gate().lock() {
-                            restore_dry_run_ticket(&mut gate, &token, ticket);
-                        }
-                        return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
-                    }
-                };
-                if let Err(msg) = engine::elevation::ensure_restore_point(&conn, &exe) {
-                    eprintln!("[cleanup_execute] 还原点创建失败: {msg}");
-                    // 2007：前端据此弹「是否继续清理？」确认框，用户点继续后带
-                    // skipRestorePoint=true 重调本命令。原因只在日志里——
-                    // Envelope 的 data 类型被 ExecuteSummary 钉死，塞不进字符串。
-                    // 归还预演凭证，让用户确认后的重试仍能通过门禁。
-                    if let Ok(mut gate) = dry_run_gate().lock() {
-                        restore_dry_run_ticket(&mut gate, &token, ticket);
-                    }
-                    return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
+    // task-062 / issue #58：含 L2+ 风险项且开关开启时，清理前必须建系统还原点。
+    // 判定统一走 cleanup_should_create_restore_point（开关 + L2+ 策略），查库失败 fail-closed。
+    let restore_point = if skip_restore_point == Some(true)
+        || !cleanup_should_create_restore_point(&conn, &item_ids)
+    {
+        None
+    } else {
+        let exe = match locate_elevation_exe(&paths) {
+            Some(p) => p,
+            None => {
+                eprintln!("[cleanup_execute] 提权 exe 未找到");
+                if let Ok(mut gate) = dry_run_gate().lock() {
+                    restore_dry_run_ticket(&mut gate, &token, ticket);
                 }
+                return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
+            }
+        };
+        match engine::elevation::ensure_restore_point(&conn, &exe) {
+            Ok(rp) => Some(rp),
+            Err(msg) => {
+                eprintln!("[cleanup_execute] 还原点创建失败: {msg}");
+                // 2007：前端据此弹「是否继续清理？」确认框，用户点继续后带
+                // skipRestorePoint=true 重调本命令。原因只在日志里——
+                // Envelope 的 data 类型被 ExecuteSummary 钉死，塞不进字符串。
+                // 归还预演凭证，让用户确认后的重试仍能通过门禁。
+                if let Ok(mut gate) = dry_run_gate().lock() {
+                    restore_dry_run_ticket(&mut gate, &token, ticket);
+                }
+                return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
             }
         }
-    }
+    };
 
     // issue #54：按用户偏好决定本次手动清理是否走保险箱，并把真实开关写入
     // cleanup_task.safebox_enabled。关闭保险箱 = 明确警告后的直接永久删除。
     let safebox_enabled = engine::prefs::get_safebox_enabled(&conn);
     let summary = if safebox_enabled {
-        engine::execute::executor::execute_items_with_safebox(
+        engine::execute::executor::execute_items_with_safebox_and_restore_point(
             &item_ids,
             &conn,
             &external_deny,
             true,
+            restore_point.as_ref(),
             // task-052 G3：把本次 cleanup_task.id 传下去，SafeBoxDeleter 才能写
             // safe_box.source_task_id（原写死 None → 该列恒 NULL，前端 Session 下拉/来源列全空）。
             // task_id < 0 表示 cleanup_task 插入失败，此时仍落 NULL，不写脏值。
@@ -570,11 +614,12 @@ pub async fn cleanup_execute(
         )
     } else {
         eprintln!("[cleanup_execute] 保险箱已关闭：按用户设置直接永久删除并逐条写审计");
-        engine::execute::executor::execute_items_with_safebox(
+        engine::execute::executor::execute_items_with_safebox_and_restore_point(
             &item_ids,
             &conn,
             &external_deny,
             false,
+            restore_point.as_ref(),
             |_item_id, _task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
                 Box::new(engine::execute::safe_box::PermanentDeleter)
             },
@@ -597,6 +642,8 @@ pub async fn cleanup_retry_locked(
     // 这是 Tauri 2 的命令注入参数，不由前端传。
     app: tauri::AppHandle,
     item_ids: Vec<i64>,
+    // issue #58：还原点失败后用户确认继续时传 true，跳过建点重试。
+    skip_restore_point: Option<bool>,
     paths: tauri::State<'_, AppPaths>,
 ) -> Result<Envelope<engine::execute::locking::RetryLockedResp>, String> {
     if item_ids.is_empty() {
@@ -614,6 +661,26 @@ pub async fn cleanup_retry_locked(
     let restart_whitelist = engine::prefs::get_restart_whitelist(&conn);
     // issue #54：重试清理同样遵循保险箱开关，并写入真实 safebox_enabled。
     let safebox_enabled = engine::prefs::get_safebox_enabled(&conn);
+
+    // issue #58：重试删除同样走统一还原点判定（开关 + L2+ 策略），且在关闭占用进程前
+    // 完成建点；失败返回 2007，前端确认后可带 skipRestorePoint 重试。
+    let restore_point = if skip_restore_point == Some(true)
+        || !cleanup_should_create_restore_point(&conn, &item_ids)
+    {
+        None
+    } else {
+        let Some(exe) = locate_elevation_exe(&paths) else {
+            eprintln!("[cleanup_retry_locked] 提权 exe 未找到");
+            return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
+        };
+        match engine::elevation::ensure_restore_point(&conn, &exe) {
+            Ok(rp) => Some(rp),
+            Err(msg) => {
+                eprintln!("[cleanup_retry_locked] 还原点创建失败: {msg}");
+                return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
+            }
+        }
+    };
 
     // 1. 只收集本次 item_ids 对应的路径（查不到跳过，不中断）。
     let mut targets: Vec<String> = Vec::with_capacity(item_ids.len());
@@ -683,11 +750,12 @@ pub async fn cleanup_retry_locked(
 
     // 3. 复用 cleanup_execute 的同一段删除编排（禁止第二套删除逻辑）。
     let summary = if safebox_enabled {
-        engine::execute::executor::execute_items_with_safebox(
+        engine::execute::executor::execute_items_with_safebox_and_restore_point(
             &item_ids,
             &conn,
             &external_deny,
             true,
+            restore_point.as_ref(),
             // task-052 G3：与 cleanup_execute 保持一致，把本次 cleanup_task.id 传给 deleter。
             |_item_id, task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
                 let source = if task_id >= 0 { Some(task_id) } else { None };
@@ -700,11 +768,12 @@ pub async fn cleanup_retry_locked(
         )
     } else {
         eprintln!("[cleanup_retry_locked] 保险箱已关闭：按用户设置直接永久删除并逐条写审计");
-        engine::execute::executor::execute_items_with_safebox(
+        engine::execute::executor::execute_items_with_safebox_and_restore_point(
             &item_ids,
             &conn,
             &external_deny,
             false,
+            restore_point.as_ref(),
             |_item_id, _task_id| -> Box<dyn engine::execute::delete::Deleter + '_> {
                 Box::new(engine::execute::safe_box::PermanentDeleter)
             },
@@ -1181,6 +1250,8 @@ pub async fn get_prefs(
 ///
 /// issue #54：`safebox_enabled` 是高风险开关，切换时额外写一条 `safebox_toggle`
 /// 审计（包含旧值与新值），确保关闭保险箱不可被静默执行。
+/// issue #58：`auto_create_restore_point` 默认开启，切换时同样写审计，
+/// 避免关闭还原点退路不可追溯。
 #[tauri::command]
 pub async fn set_prefs(
     prefs: engine::prefs::Prefs,
@@ -1194,6 +1265,7 @@ pub async fn set_prefs(
         }
     };
     let safebox_before = engine::prefs::get_safebox_enabled(&conn);
+    let restore_point_before = engine::prefs::get_auto_create_restore_point(&conn);
     if let Err(e) = engine::prefs::set_auto_restart(&conn, prefs.auto_restart_on_close) {
         eprintln!("[set_prefs] write: {e}");
         return Ok(Envelope::err(INTERNAL));
@@ -1249,6 +1321,13 @@ pub async fn set_prefs(
         eprintln!("[set_prefs] write safebox_enabled: {e}");
         return Ok(Envelope::err(INTERNAL));
     }
+    // issue #58：清理前自动创建系统还原点。默认 true；关闭后所有清理路径都不建点。
+    if let Err(e) =
+        engine::prefs::set_auto_create_restore_point(&conn, prefs.auto_create_restore_point)
+    {
+        eprintln!("[set_prefs] write auto_create_restore_point: {e}");
+        return Ok(Envelope::err(INTERNAL));
+    }
     // 开关发生变化时写审计：高风险操作不允许静默切换。
     if prefs.safebox_enabled != safebox_before {
         let detail = serde_json::json!({
@@ -1262,6 +1341,20 @@ pub async fn set_prefs(
             engine::rusqlite::params![now_unix_secs() as i64, detail],
         ) {
             eprintln!("[set_prefs] audit safebox_toggle failed: {e}");
+        }
+    }
+    if prefs.auto_create_restore_point != restore_point_before {
+        let detail = serde_json::json!({
+            "enabled": prefs.auto_create_restore_point,
+            "previous": restore_point_before,
+        })
+        .to_string();
+        if let Err(e) = conn.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, detail, result)
+             VALUES (?1, 'user', 'restore_point_toggle', 'prefs.auto_create_restore_point', ?2, 'success')",
+            engine::rusqlite::params![now_unix_secs() as i64, detail],
+        ) {
+            eprintln!("[set_prefs] audit restore_point_toggle failed: {e}");
         }
     }
     Ok(Envelope::ok(engine::prefs::Prefs::load(&conn)))
@@ -1926,6 +2019,8 @@ pub async fn registry_health_scan(
 #[tauri::command]
 pub async fn registry_health_delete(
     targets: Vec<RunTarget>,
+    // issue #58：还原点失败后用户确认继续时传 true，跳过建点重试。
+    skip_restore_point: Option<bool>,
     paths_ctx: tauri::State<'_, AppPaths>,
 ) -> Result<Envelope<RegistryDeleteResult>, String> {
     if targets.is_empty() {
@@ -1942,6 +2037,28 @@ pub async fn registry_health_delete(
     };
     let elevation_exe = locate_elevation_exe(&paths_ctx);
     let mut result = RegistryDeleteResult::default();
+
+    // issue #58：删除 Run 启动项属于统一触发范围（注册表删除）；开关开启时
+    // 必须在动手前创建还原点，失败返回 2007，由前端二次确认后才允许跳过。
+    let restore_decision = registry_restore_point_decision(&conn);
+    let restore_point = if skip_restore_point == Some(true)
+        || restore_decision != engine::restore::RestorePointDecision::Create
+    {
+        None
+    } else {
+        let Some(exe) = elevation_exe.as_deref() else {
+            eprintln!("[registry_health_delete] 提权 exe 未找到，无法创建还原点");
+            return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
+        };
+        match engine::elevation::ensure_restore_point(&conn, exe) {
+            Ok(rp) => Some(rp),
+            Err(msg) => {
+                eprintln!("[registry_health_delete] 还原点创建失败: {msg}");
+                return Ok(Envelope::err(engine::ipc::error_codes::RESTOREPOINT_FAILED));
+            }
+        }
+    };
+
     let mut l3_denied = 0usize;
     let mut elevation_cancelled = 0usize;
     let mut backup_failed = 0usize;
@@ -2208,11 +2325,14 @@ pub async fn registry_health_delete(
         }
     }
 
+    result.restore_point_name = restore_point.as_ref().map(|rp| rp.name.clone());
+    result.restore_point_seq = restore_point.as_ref().map(|rp| rp.sequence);
     eprintln!(
-        "[registry_health_delete] deleted={} failed={} backups={}",
+        "[registry_health_delete] deleted={} failed={} backups={} restorePoint={:?}",
         result.deleted.len(),
         result.failed.len(),
-        result.backups.len()
+        result.backups.len(),
+        result.restore_point_seq
     );
     for b in &result.backups {
         eprintln!("[registry_health_delete] 备份 → {b}");
@@ -2929,6 +3049,97 @@ mod dry_run_gate_tests {
 
         let without_token = dry_run_response_json(&resp, None);
         assert!(without_token.get("dryRunToken").is_none());
+    }
+}
+
+/// issue #58：清理 / 注册表路径统一还原点判定。
+#[cfg(test)]
+mod restore_point_policy_tests {
+    use super::*;
+    use engine::restore::RestorePointDecision;
+    use engine::rusqlite::Connection;
+
+    fn conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        engine::db::migrate::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO scan_session (id, started_at, status, scope) VALUES (1, 0, 'finished', 'full')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_item(conn: &Connection, risk: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO cleanup_item
+             (session_id, module_code, category, path, size_bytes, risk_level, description)
+             VALUES (1, 'A', 'test_cat', ?1, 1024, ?2, 'test')",
+            engine::rusqlite::params![format!(r"C:\Temp\{risk}.tmp"), risk],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn cleanup_path_triggers_for_l2_and_respects_preference() {
+        let conn = conn();
+        let l2 = insert_item(&conn, "L2");
+        assert_eq!(
+            cleanup_restore_point_decision(&conn, &[l2]).unwrap(),
+            RestorePointDecision::Create,
+            "默认开启 + L2 必须建还原点"
+        );
+
+        engine::prefs::set_auto_create_restore_point(&conn, false).unwrap();
+        assert_eq!(
+            cleanup_restore_point_decision(&conn, &[l2]).unwrap(),
+            RestorePointDecision::SkipByPreference,
+            "开关关闭后即使 L2 也不建还原点"
+        );
+    }
+
+    #[test]
+    fn cleanup_path_does_not_trigger_for_l1() {
+        let conn = conn();
+        let l1 = insert_item(&conn, "L1");
+        assert_eq!(
+            cleanup_restore_point_decision(&conn, &[l1]).unwrap(),
+            RestorePointDecision::SkipNoTrigger,
+            "L1 缓存清理不弹 UAC 建还原点"
+        );
+    }
+
+    #[test]
+    fn cleanup_query_failure_is_fail_closed_only_when_preference_on() {
+        let conn = conn();
+        conn.execute("DROP TABLE cleanup_item", []).unwrap();
+        assert!(
+            cleanup_should_create_restore_point(&conn, &[1]),
+            "查不清风险且开关开启时必须按需要处理（fail-closed）"
+        );
+
+        engine::prefs::set_auto_create_restore_point(&conn, false).unwrap();
+        assert!(
+            !cleanup_should_create_restore_point(&conn, &[1]),
+            "开关明确关闭时不应再尝试建点"
+        );
+    }
+
+    #[test]
+    fn registry_delete_path_triggers_and_respects_preference() {
+        let conn = conn();
+        assert_eq!(
+            registry_restore_point_decision(&conn),
+            RestorePointDecision::Create,
+            "默认开启时删除注册表 Run 值必须触发还原点"
+        );
+        engine::prefs::set_auto_create_restore_point(&conn, false).unwrap();
+        assert_eq!(
+            registry_restore_point_decision(&conn),
+            RestorePointDecision::SkipByPreference,
+            "开关关闭时注册表删除不建还原点"
+        );
     }
 }
 

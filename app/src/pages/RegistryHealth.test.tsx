@@ -453,3 +453,97 @@ describe("issue #56：逐项确认与提权失败提示", () => {
     expect(screen.getByText(/用户取消了 UAC 提权请求/)).toBeTruthy();
   });
 });
+
+describe("issue #58：注册表删除的还原点确认与展示", () => {
+  it("2007 时二次确认后带 skipRestorePoint 重试并如实标注未创建", async () => {
+    let deleteCount = 0;
+    mockInvoke({
+      registry_health_delete: () => {
+        deleteCount += 1;
+        if (deleteCount === 1) {
+          return Promise.resolve({
+            code: 2007,
+            message: "系统还原点创建失败",
+            data: null,
+          });
+        }
+        return Promise.resolve(
+          ok({ deleted: ["GhostLauncher"], failed: [], backups: ["C:\\bk\\1.reg"] })
+        );
+      },
+    });
+    vi.mocked(window.confirm).mockReturnValue(true);
+    render(<RegistryHealth />);
+    await screen.findByText("GhostLauncher");
+
+    fireEvent.click(screen.getByLabelText("选择 GhostLauncher"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    await waitFor(() => expect(callsOf("registry_health_delete")).toHaveLength(2));
+    const calls = callsOf("registry_health_delete");
+    expect(calls[0]).toEqual({
+      targets: [
+        {
+          root: "HKCU",
+          subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          valueName: "GhostLauncher",
+        },
+      ],
+    });
+    expect(calls[1]).toEqual({
+      targets: [
+        {
+          root: "HKCU",
+          subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          valueName: "GhostLauncher",
+        },
+      ],
+      skipRestorePoint: true,
+    });
+    expect(vi.mocked(window.confirm)).toHaveBeenCalledTimes(2);
+    expect(String(vi.mocked(window.confirm).mock.calls[1][0])).toContain("系统还原点创建失败");
+    expect(await screen.findByText(/本次未创建系统还原点/)).toBeTruthy();
+  });
+
+  it("取消还原点失败确认时不重试并提示已取消", async () => {
+    mockInvoke({
+      registry_health_delete: () =>
+        Promise.resolve({ code: 2007, message: "系统还原点创建失败", data: null }),
+    });
+    vi.mocked(window.confirm)
+      .mockReturnValueOnce(true)
+      .mockReturnValueOnce(false);
+    render(<RegistryHealth />);
+    await screen.findByText("GhostLauncher");
+
+    fireEvent.click(screen.getByLabelText("选择 GhostLauncher"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    expect(await screen.findByText(/已取消删除：系统还原点创建失败/)).toBeTruthy();
+    expect(callsOf("registry_health_delete")).toHaveLength(1);
+  });
+
+  it("成功删除时展示还原点名称与序号", async () => {
+    mockInvoke({
+      registry_health_delete: () =>
+        Promise.resolve(
+          ok({
+            deleted: ["GhostLauncher"],
+            failed: [],
+            backups: ["C:\\bk\\1.reg"],
+            restorePointName: "C-clean cleanup #0 2026-12-25 00:00:00",
+            restorePointSeq: 42,
+          })
+        ),
+    });
+    render(<RegistryHealth />);
+    await screen.findByText("GhostLauncher");
+
+    fireEvent.click(screen.getByLabelText("选择 GhostLauncher"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    expect(await screen.findByText(/删除前已创建系统还原点/)).toBeTruthy();
+    expect(screen.getByText(/C-clean cleanup #0 2026-12-25 00:00:00/)).toBeTruthy();
+    expect(screen.getByText(/（#42）/)).toBeTruthy();
+  });
+});
