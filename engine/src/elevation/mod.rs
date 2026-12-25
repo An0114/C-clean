@@ -33,7 +33,18 @@ use std::path::Path;
 ///
 /// task-065：加 `dism_analyze` / `dism_cleanup`。注意**这两条命令没有参数通道**
 /// （DISM 参数在提权 exe 里是硬编码常量），`/ResetBase` 无法传入。
-pub const ALLOWED_COMMANDS: &[&str] = &["create_restore_point", "dism_analyze", "dism_cleanup"];
+pub const ALLOWED_COMMANDS: &[&str] = &[
+    "create_restore_point",
+    "dism_analyze",
+    "dism_cleanup",
+    "delete_run_value",
+];
+
+/// 注册表 Run 值删除命令名（issue #56）。
+pub const DELETE_RUN_VALUE_CMD: &str = "delete_run_value";
+/// 提权 exe 允许的 HKLM Run 视图。
+pub const RUN_VIEW_64: &str = "64";
+pub const RUN_VIEW_32: &str = "32";
 
 /// 提权 exe 的退出码约定（与 `elevation/src/main.rs` 同步）。
 pub mod exit_codes {
@@ -126,6 +137,33 @@ pub fn ensure_restore_point(conn: &rusqlite::Connection, exe_path: &Path) -> Res
     }
 
     Ok(seq)
+}
+
+/// 删除 HKLM Run 下的一个值（issue #56）。
+///
+/// The elevated binary only accepts a view (`64` / `32`) and a validated value
+/// name; the key path is hardcoded inside the binary. This wrapper rejects bad
+/// input before UAC is shown.
+pub fn delete_run_value(
+    exe_path: &Path,
+    view: &str,
+    value_name: &str,
+) -> Result<ElevatedResult, String> {
+    let view = match view {
+        RUN_VIEW_64 => RUN_VIEW_64,
+        RUN_VIEW_32 => RUN_VIEW_32,
+        _ => {
+            return Err(format!(
+                "不支持的注册表视图 `{view}`（仅允许 {RUN_VIEW_64} / {RUN_VIEW_32}）"
+            ))
+        }
+    };
+    crate::scan::registry_health::validate_run_value_name(value_name)?;
+    run_elevated(
+        exe_path,
+        DELETE_RUN_VALUE_CMD,
+        &[("--view", view), ("--value-name", value_name)],
+    )
 }
 
 fn unix_secs() -> i64 {
@@ -510,6 +548,27 @@ mod tests {
     #[test]
     fn validate_accepts_whitelisted_command() {
         assert!(validate_command("create_restore_point").is_ok());
+        assert!(validate_command("delete_run_value").is_ok());
+    }
+
+    #[test]
+    fn delete_run_value_rejects_bad_view_and_name_before_launching() {
+        let missing = Path::new("Z:/nope/cclean-elevation.exe");
+        let err = delete_run_value(missing, "63", "MyApp").expect_err("非法视图必须拒绝");
+        assert!(err.contains("不支持的注册表视图"), "实际: {err}");
+
+        let err = delete_run_value(missing, "64", r"Bad\Name").expect_err("非法值名必须拒绝");
+        assert!(err.contains("非法字符"), "实际: {err}");
+    }
+
+    #[test]
+    fn delete_run_value_passes_whitelist_before_exe_check() {
+        let missing = Path::new("Z:/nope/cclean-elevation.exe");
+        let err = delete_run_value(missing, "64", "MyApp").expect_err("exe 不存在必须报错");
+        assert!(
+            err.contains("不存在"),
+            "合法参数应通过白名单/校验，走到 exe 存在性检查；实际: {err}"
+        );
     }
 
     #[test]

@@ -86,6 +86,14 @@ fn dism_commands_are_whitelisted_on_engine_side() {
 }
 
 #[test]
+fn delete_run_value_is_whitelisted_on_engine_side() {
+    assert!(
+        engine::elevation::validate_command("delete_run_value").is_ok(),
+        "delete_run_value 必须在 engine 侧白名单内"
+    );
+}
+
+#[test]
 fn resetbase_is_never_a_command() {
     // `/ResetBase` 是 DISM 的**参数**而不是本 exe 的命令；这里再钉一次
     // 「没有任何命令名与它沾边」，防止有人为了「支持」它而开一条新命令。

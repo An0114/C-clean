@@ -47,7 +47,12 @@ const EXIT_EXEC_FAILED: i32 = 4;
 /// task-065 加了 `dism_analyze` / `dism_cleanup`。这两个命令的 DISM 参数
 /// **完全硬编码**（见 [`dism`] 模块）——不是「解析参数后拒绝危险值」，
 /// 而是「根本没有传参入口」。`/ResetBase` 从结构上就不可能被送进 DISM。
-const ALLOWED_COMMANDS: &[&str] = &["create_restore_point", "dism_analyze", "dism_cleanup"];
+const ALLOWED_COMMANDS: &[&str] = &[
+    "create_restore_point",
+    "dism_analyze",
+    "dism_cleanup",
+    "delete_run_value",
+];
 
 /// DISM 超时上限（15 分钟）。
 ///
@@ -108,6 +113,7 @@ fn run(args: &[String]) -> i32 {
         // 与 argv 完全无关，`/ResetBase` 没有任何入口能拼进去。
         "dism_analyze" => run_dism_cmd(cmd, &args[1..], &result_path, dism::Action::Analyze),
         "dism_cleanup" => run_dism_cmd(cmd, &args[1..], &result_path, dism::Action::Cleanup),
+        "delete_run_value" => run_delete_run_value(cmd, &args[1..], &result_path),
         // 白名单已过滤，走到这里是 ALLOWED 与 match 不同步的 bug。
         other => {
             eprintln!("[elevation] 白名单与分发不一致: {other}");
@@ -197,6 +203,47 @@ fn run_dism_cmd(cmd: &str, args: &[String], result_path: &str, action: dism::Act
         }
         Err(e) => {
             write_output_result(result_path, false, cmd, &e, "");
+            eprintln!("[elevation] {cmd} 失败: {e}");
+            EXIT_EXEC_FAILED
+        }
+    }
+}
+
+/// Delete one value under an HKLM Run key (issue #56).
+///
+/// Only `--view 64|32` and `--value-name` are accepted; the actual key path is
+/// hardcoded in [`registry::subkey_for_view`], so no arbitrary registry path
+/// can cross the UAC boundary.
+fn run_delete_run_value(cmd: &str, args: &[String], result_path: &str) -> i32 {
+    let Some(view) = take_flag(args, "--view") else {
+        let msg = "缺少 --view <64|32>";
+        write_result(result_path, false, cmd, msg, None);
+        return EXIT_BAD_USAGE;
+    };
+    let Some(value_name) = take_flag(args, "--value-name") else {
+        let msg = "缺少 --value-name <name>";
+        write_result(result_path, false, cmd, msg, None);
+        return EXIT_BAD_USAGE;
+    };
+    let subkey = match registry::subkey_for_view(&view) {
+        Ok(s) => s,
+        Err(e) => {
+            write_result(result_path, false, cmd, &e, None);
+            return EXIT_BAD_USAGE;
+        }
+    };
+    if let Err(e) = registry::validate_value_name(&value_name) {
+        write_result(result_path, false, cmd, &e, None);
+        return EXIT_BAD_USAGE;
+    }
+
+    match registry::delete_run_value(subkey, &value_name) {
+        Ok(message) => {
+            write_result(result_path, true, cmd, &message, None);
+            EXIT_OK
+        }
+        Err(e) => {
+            write_result(result_path, false, cmd, &e, None);
             eprintln!("[elevation] {cmd} 失败: {e}");
             EXIT_EXEC_FAILED
         }
@@ -579,6 +626,273 @@ mod restore {
     }
 }
 
+// ===================== 注册表 Run 值删除（issue #56） =====================
+
+/// Strict registry deletion helper for the elevated process.
+///
+/// The only input allowed to select a key is `64` / `32`; both map to
+/// hardcoded HKLM Run paths. Value names are validated and re-read before
+/// deletion, and L3 entries are rejected again inside the elevated process.
+mod registry {
+    const RUN_SUBKEY_HKLM_64: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_SUBKEY_HKLM_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+
+    pub fn subkey_for_view(view: &str) -> Result<&'static str, String> {
+        match view {
+            "64" => Ok(RUN_SUBKEY_HKLM_64),
+            "32" => Ok(RUN_SUBKEY_HKLM_32),
+            other => Err(format!("不支持的注册表视图 `{other}`（仅允许 64 / 32）")),
+        }
+    }
+
+    pub fn validate_value_name(name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("注册表值名不能为空".to_string());
+        }
+        if name.chars().count() > 255 {
+            return Err("注册表值名过长（上限 255 字符）".to_string());
+        }
+        if name.trim() != name {
+            return Err("注册表值名不能包含首尾空白".to_string());
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err("注册表值名包含控制字符，拒绝".to_string());
+        }
+        if name.contains('\\') || name.contains('/') || name.contains('"') || name.contains("..") {
+            return Err("注册表值名包含非法字符，拒绝".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn delete_run_value(subkey: &str, value_name: &str) -> Result<String, String> {
+        validate_value_name(value_name)?;
+        win::delete_run_value(subkey, value_name)
+    }
+
+    /// 安全软件关键词（命中即 L3：删了会降低防护）。
+    const SECURITY_KEYWORDS: &[&str] = &[
+        "securityhealth",
+        "windowsdefender",
+        "defender",
+        "kaspersky",
+        "avast",
+        "avg",
+        "bitdefender",
+        "eset",
+        "nod32",
+        "mcafee",
+        "symantec",
+        "norton",
+        "huorong",
+        "火绒",
+        "360",
+        "qqpcmgr",
+        "tencentpcmanager",
+    ];
+
+    fn extract_exe_path(cmd: &str) -> Option<String> {
+        let t = cmd.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if let Some(rest) = t.strip_prefix('"') {
+            return rest.find('"').map(|i| rest[..i].to_string());
+        }
+        let lower = t.to_ascii_lowercase();
+        if let Some(i) = lower.find(".exe") {
+            return Some(t[..i + 4].to_string());
+        }
+        t.split_whitespace().next().map(|s| s.to_string())
+    }
+
+    /// 提权进程内的 L3 复核（防主进程被绕过后的纵深防御）。
+    ///
+    /// 与 engine 的 `classify_run_risk` 保持同一口径：值名或命令行命中安全软件
+    /// 关键词，或可执行文件位于 C:\Windows 下，都拒绝删除。
+    pub(super) fn is_l3_command(value_name: &str, cmd: &str) -> bool {
+        let lower_name = value_name.to_ascii_lowercase();
+        let lower_cmd = cmd.to_ascii_lowercase();
+        if SECURITY_KEYWORDS
+            .iter()
+            .any(|k| lower_name.contains(k) || lower_cmd.contains(k))
+        {
+            return true;
+        }
+        let exe = extract_exe_path(cmd)
+            .unwrap_or_default()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let expanded = exe
+            .replace("%windir%", "c:\\windows")
+            .replace("%systemroot%", "c:\\windows");
+        expanded.starts_with("c:\\windows\\")
+    }
+
+    #[cfg(windows)]
+    mod win {
+        use std::ffi::c_void;
+
+        type Hkey = *mut c_void;
+
+        const HKEY_LOCAL_MACHINE: Hkey = -2147483646isize as Hkey;
+        const KEY_QUERY_VALUE: u32 = 0x0001;
+        const KEY_SET_VALUE: u32 = 0x0002;
+        const ERROR_SUCCESS: i32 = 0;
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_MORE_DATA: i32 = 234;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: Hkey,
+                subkey: *const u16,
+                options: u32,
+                sam: u32,
+                result: *mut Hkey,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hkey: Hkey,
+                value_name: *const u16,
+                reserved: *mut u32,
+                value_type: *mut u32,
+                data: *mut u8,
+                data_len: *mut u32,
+            ) -> i32;
+            fn RegDeleteValueW(hkey: Hkey, value_name: *const u16) -> i32;
+            fn RegCloseKey(hkey: Hkey) -> i32;
+        }
+
+        struct Key(Hkey);
+
+        impl Drop for Key {
+            fn drop(&mut self) {
+                // SAFETY: the handle is owned by this struct and closed once.
+                let _ = unsafe { RegCloseKey(self.0) };
+            }
+        }
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        fn decode_utf16(bytes: &[u8]) -> String {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .to_string()
+        }
+
+        fn open_run_key(subkey: &str) -> Result<Key, String> {
+            let sub_w = to_wide(subkey);
+            let mut hkey: Hkey = std::ptr::null_mut();
+            // SAFETY: sub_w is NUL-terminated and alive for the call; hkey is
+            // a stack variable written by the API.
+            let rc = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    sub_w.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(format!(
+                    "打开 HKLM\\{subkey} 失败，状态码 {rc}（可能权限不足）"
+                ));
+            }
+            Ok(Key(hkey))
+        }
+
+        fn query_value(key: &Key, value_name: &str) -> Result<Option<(u32, Vec<u8>)>, String> {
+            let name_w = to_wide(value_name);
+            let mut kind: u32 = 0;
+            let mut len: u32 = 0;
+            // SAFETY: name_w is NUL-terminated; null data asks for the required size.
+            let rc = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    std::ptr::null_mut(),
+                    &mut len,
+                )
+            };
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA {
+                return Err(format!("查询注册表值失败，状态码 {rc}"));
+            }
+            if len == 0 {
+                return Ok(Some((kind, Vec::new())));
+            }
+            let mut data = vec![0u8; len as usize];
+            let mut got = len;
+            // SAFETY: data has capacity len; name_w and data outlive the call.
+            let rc = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut got,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(format!("读取注册表值失败，状态码 {rc}"));
+            }
+            data.truncate(got as usize);
+            Ok(Some((kind, data)))
+        }
+
+        pub fn delete_run_value(subkey: &str, value_name: &str) -> Result<String, String> {
+            let key = open_run_key(subkey)?;
+            let Some((kind, data)) = query_value(&key, value_name)? else {
+                return Ok("目标 Run 值已不存在（幂等）".to_string());
+            };
+            let cmd = if kind == 1 || kind == 2 {
+                decode_utf16(&data)
+            } else {
+                String::new()
+            };
+            if super::is_l3_command(value_name, &cmd) {
+                return Err(
+                    "命中 L3 保护（系统组件或安全软件启动项），提权进程拒绝删除".to_string()
+                );
+            }
+
+            let name_w = to_wide(value_name);
+            // SAFETY: key is open with KEY_SET_VALUE; name_w is NUL-terminated.
+            let rc = unsafe { RegDeleteValueW(key.0, name_w.as_ptr()) };
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok("目标 Run 值已不存在（幂等）".to_string());
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(format!("删除注册表值失败，状态码 {rc}"));
+            }
+
+            // Re-read on the same handle to confirm the value is really gone.
+            match query_value(&key, value_name)? {
+                None => Ok("已删除 Run 值（删除后复查确认）".to_string()),
+                Some(_) => Err("删除后复查仍发现该 Run 值".to_string()),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod win {
+        pub fn delete_run_value(_subkey: &str, _value_name: &str) -> Result<String, String> {
+            Err("注册表删除仅支持 Windows".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +1099,118 @@ mod tests {
             decode_oem(b"Component Store Cleanup Recommended : No"),
             "Component Store Cleanup Recommended : No"
         );
+    }
+
+    // ============ issue #56：HKLM Run 值删除白名单 ============
+
+    #[test]
+    fn delete_run_value_passes_whitelist_before_argument_checks() {
+        let args = vec!["delete_run_value".to_string()];
+        assert_eq!(
+            run(&args),
+            EXIT_BAD_USAGE,
+            "delete_run_value 必须在白名单内（应报缺 --result 而非未知命令）"
+        );
+    }
+
+    #[test]
+    fn delete_run_value_accepts_only_hardcoded_run_views() {
+        assert_eq!(
+            registry::subkey_for_view("64").unwrap(),
+            r"Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(
+            registry::subkey_for_view("32").unwrap(),
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+        );
+        for bad in [
+            "",
+            "63",
+            "x64",
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        ] {
+            assert!(
+                registry::subkey_for_view(bad).is_err(),
+                "非法视图必须拒绝: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_run_value_rejects_unsafe_value_names() {
+        for bad in ["", " a", "a ", "a\\b", "a/b", "a\"b", "a..b", "a\nb"] {
+            assert!(
+                registry::validate_value_name(bad).is_err(),
+                "非法值名必须拒绝: {bad:?}"
+            );
+        }
+        assert!(registry::validate_value_name("MyApp").is_ok());
+    }
+
+    #[test]
+    fn delete_run_value_missing_view_writes_failure_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("delete.json");
+        let args = vec![
+            "delete_run_value".to_string(),
+            "--value-name".to_string(),
+            "MyApp".to_string(),
+            "--result".to_string(),
+            p.to_string_lossy().to_string(),
+        ];
+        assert_eq!(run(&args), EXIT_BAD_USAGE);
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains(r#""ok":false"#), "实际: {s}");
+        assert!(s.contains("缺少 --view"), "实际: {s}");
+    }
+
+    #[test]
+    fn delete_run_value_rejects_non_whitelisted_view_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("delete-view.json");
+        let args = vec![
+            "delete_run_value".to_string(),
+            "--view".to_string(),
+            "63".to_string(),
+            "--value-name".to_string(),
+            "MyApp".to_string(),
+            "--result".to_string(),
+            p.to_string_lossy().to_string(),
+        ];
+        assert_eq!(run(&args), EXIT_BAD_USAGE);
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains("不支持的注册表视图"), "实际: {s}");
+    }
+
+    #[test]
+    fn elevated_l3_recheck_checks_both_value_name_and_command() {
+        // 安全软件关键词：值名命中（即使命令行看起来无害）
+        assert!(registry::is_l3_command(
+            "KasperskyLab",
+            r"C:\Program Files\Foo\foo.exe"
+        ));
+        // 命令行命中
+        assert!(registry::is_l3_command(
+            "RandomName",
+            r"C:\Program Files\BitDefender\bd.exe --silent"
+        ));
+        // 系统目录（含环境变量写法）
+        assert!(registry::is_l3_command(
+            "SysEntry",
+            r"C:\Windows\System32\svchost.exe"
+        ));
+        assert!(registry::is_l3_command(
+            "EnvEntry",
+            r"%windir%\system32\SecurityHealthSystray.exe"
+        ));
+        assert!(registry::is_l3_command(
+            "EnvEntry2",
+            r"%SystemRoot%\System32\cmd.exe"
+        ));
+        // 普通第三方程序放行
+        assert!(!registry::is_l3_command(
+            "MyApp",
+            r"D:\Tools\MyApp\app.exe --minimized"
+        ));
     }
 }

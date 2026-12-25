@@ -59,6 +59,10 @@ const RISK_L3 = "L3";
 
 /** 安全红线拒绝（engine::ipc::error_codes::WHITELIST_DENIED）。 */
 const CODE_WHITELIST_DENIED = 2002;
+/** 提权被取消（engine::ipc::error_codes::ELEVATION_DENIED）。 */
+const CODE_ELEVATION_DENIED = 2004;
+/** 注册表备份失败（engine::ipc::error_codes::REG_BACKUP_FAILED）。 */
+const CODE_REG_BACKUP_FAILED = 2006;
 
 type InnerTab = "run" | "uninstall" | "task";
 
@@ -188,19 +192,21 @@ export default function RegistryHealth() {
     const picked = report.runItems.filter((i) => selected.has(selectKey(i)));
     if (picked.length === 0) return;
 
+    // issue #56：默认逐项确认。批量删除也必须逐项确认，不能一次确认删多项。
     const targets: RunTarget[] = [];
-    for (const i of picked) {
+    for (let idx = 0; idx < picked.length; idx += 1) {
+      const i = picked[idx];
       const t = toTarget(i);
-      if (t) targets.push(t);
+      if (!t) continue;
+      const ok = window.confirm(
+        `将删除启动项「${i.name}」（${idx + 1}/${picked.length}）\n\n` +
+          `键：${i.registryKey}\n命令：${i.path}\n\n` +
+          "删除前会自动导出 .reg 备份并写入历史记录；HKLM 项将单独请求管理员权限。" +
+          "确认删除这一项？"
+      );
+      if (ok) targets.push(t);
     }
     if (targets.length === 0) return;
-
-    const list = picked.map((i) => `· ${i.name}`).join("\n");
-    const ok = window.confirm(
-      `将删除以下 ${targets.length} 个开机启动项：\n\n${list}\n\n` +
-        "删除前会自动导出 .reg 备份到「数据目录\\registry_backups\\」，双击备份即可还原。确认继续？"
-    );
-    if (!ok) return;
 
     setDeleting(true);
     setDelError("");
@@ -209,6 +215,16 @@ export default function RegistryHealth() {
       const env = await apiRaw<RegistryDeleteResult>("registry_health_delete", { targets });
       if (env.code === CODE_WHITELIST_DENIED) {
         setDelError("全部被安全红线拒绝：勾选项里有系统组件或安全软件启动项（L3）");
+        return;
+      }
+      if (env.code === CODE_ELEVATION_DENIED) {
+        setDelError(
+          "提权被取消或失败：HKLM 启动项未删除。可重试，并在 UAC 弹窗中选择「是」；HKCU 项不需要提权。"
+        );
+        return;
+      }
+      if (env.code === CODE_REG_BACKUP_FAILED) {
+        setDelError("注册表备份写入失败，已中止删除（fail-closed）。请检查数据目录写入权限后重试。");
         return;
       }
       if (env.code !== 0) {
@@ -351,6 +367,11 @@ export default function RegistryHealth() {
             >
               <div style={{ fontSize: 13 }}>
                 已选 <strong>{selected.size}</strong> 项
+                {selected.size > 1 && (
+                  <span style={{ color: "var(--text-muted)" }}>
+                    {" "}· 批量删除将逐项确认，HKLM 项逐项请求 UAC
+                  </span>
+                )}
               </div>
               <button
                 onClick={doDelete}
@@ -391,16 +412,36 @@ export default function RegistryHealth() {
             <div
               style={{
                 marginTop: 12,
-                background: delResult.failed.length === 0 ? "#ecfdf5" : "#fffbeb",
-                border: `1px solid ${delResult.failed.length === 0 ? "#6ee7b7" : "#fcd34d"}`,
-                color: delResult.failed.length === 0 ? "#065f46" : "#92400e",
+                background:
+                  delResult.failed.length === 0
+                    ? "#ecfdf5"
+                    : delResult.deleted.length === 0
+                      ? "#fee2e2"
+                      : "#fffbeb",
+                border: `1px solid ${
+                  delResult.failed.length === 0
+                    ? "#6ee7b7"
+                    : delResult.deleted.length === 0
+                      ? "#fca5a5"
+                      : "#fcd34d"
+                }`,
+                color:
+                  delResult.failed.length === 0
+                    ? "#065f46"
+                    : delResult.deleted.length === 0
+                      ? "#b91c1c"
+                      : "#92400e",
                 padding: 12,
                 borderRadius: 8,
                 fontSize: 13,
               }}
             >
               <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                已删除 {delResult.deleted.length} 个启动项
+                {delResult.deleted.length > 0 && delResult.failed.length === 0
+                  ? `已删除 ${delResult.deleted.length} 个启动项`
+                  : delResult.deleted.length > 0
+                    ? `已删除 ${delResult.deleted.length} 个，失败 ${delResult.failed.length} 个`
+                    : `删除未完成（${delResult.failed.length} 项失败）`}
               </div>
               {/* 备份路径必须显示：不告诉用户备份在哪，等于没备份 */}
               {delResult.backups.length > 0 && (
