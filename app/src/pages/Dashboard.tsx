@@ -28,7 +28,24 @@ interface ScanProgress {
 }
 
 type Status = "loading" | "ok" | "error";
-type ScanStatus = "idle" | "scanning" | "done" | "error";
+type ScanStatus = "idle" | "scanning" | "done" | "cancelled" | "error";
+
+export interface FullScanResult {
+  sessionId: number;
+  status: "finished" | "cancelled" | "failed";
+  summary: {
+    totalItems: number;
+    totalBytes: number;
+    cancelled: boolean;
+    supplemental?: {
+      residual?: { registryItems: unknown[]; fileItems: unknown[]; totalBytes: number } | null;
+      bigFiles?: { categories: unknown[]; topFiles: unknown[]; targetSpaces: unknown[]; totalBytes: number; truncated: boolean } | null;
+      registryHealth?: { runItems: unknown[]; uninstallItems: unknown[]; taskItems: unknown[]; taskScanAvailable: boolean } | null;
+      winsxsManual: boolean;
+    } | null;
+  } | null;
+  error: string | null;
+}
 
 /**
  * task-053 G7.3：`scan_start` resolve 后延迟退订的时长。
@@ -78,7 +95,17 @@ const btnStyle = (disabled: boolean): React.CSSProperties => ({
   cursor: disabled ? "not-allowed" : "pointer",
 });
 
-export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
+export default function Dashboard({
+  scanSignal = 0,
+  onScanResult,
+  onViewResults,
+}: {
+  scanSignal?: number;
+  /** 扫描结束回调；`navigate` 为 true 时表示应切到结果中心（仅成功完成自动跳转）。 */
+  onScanResult?: (result: FullScanResult, navigate?: boolean) => void;
+  /** 扫描 IPC 本身失败时仍可前往清理列表查看已落库的旧结果。 */
+  onViewResults?: () => void;
+}) {
   const [status, setStatus] = useState<Status>("loading");
   const [data, setData] = useState<CleanupStats | null>(null);
   const [msg, setMsg] = useState<string>("");
@@ -89,6 +116,8 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
   const [scanMsg, setScanMsg] = useState<string>("");
   // task-063：取消请求已发出（按钮切「正在停止…」，等扫描真正结束再复位）。
   const [cancelling, setCancelling] = useState(false);
+  // issue #55：保留最近一次扫描结果，取消/失败时「查看已取得结果」不能丢 summary。
+  const [lastScanResult, setLastScanResult] = useState<FullScanResult | null>(null);
 
   // task-053 G7.3：延迟退订的兜底定时器句柄（卸载时清掉，避免泄漏）。
   const tailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -128,6 +157,8 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
     setCancelling(false);
     setScanMsg("");
     setProgress(null);
+    // issue #55：清掉上一轮结果，避免本轮 IPC 失败时「查看已保留结果」误用旧结果。
+    setLastScanResult(null);
     // 上一次扫描可能还挂着兜底定时器，先清掉，免得它退订本次的订阅。
     if (tailTimerRef.current !== null) {
       clearTimeout(tailTimerRef.current);
@@ -166,13 +197,26 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
 
       // debt-cleanup-003 Bug-1：scan_start 签名 scope: String 必填、target_drive: Option<String>。
       // Tauri 2 自动把 camelCase JS 参转 snake_case Rust 参：targetDrive → target_drive。
-      await api("scan_start", { scope: "full", targetDrive: null });
+      const result = await api<FullScanResult>("scan_start", { scope: "full", targetDrive: null });
+      setLastScanResult(result);
 
       // task-053 G7.3 兜底：后端已 force 发出 100，但事件可能还在投递队列里。
       // 先把 UI 置满，杜绝「按钮已变『再次扫描』但进度条停在 88%」。
       // progress 为 null（一条事件都没收到）时保持 null，不伪造 sessionId。
-      setProgress((p) => (p ? { ...p, percent: 100 } : p));
-      setScanStatus("done");
+      if (result.status === "finished") {
+        setProgress((p) => (p ? { ...p, percent: 100 } : p));
+        setScanStatus("done");
+        onScanResult?.(result, true);
+      } else if (result.status === "cancelled") {
+        setCancelling(false);
+        setScanStatus("cancelled");
+        setScanMsg("扫描已取消，已取得的结果保留。");
+        onScanResult?.(result, false);
+      } else {
+        setScanStatus("error");
+        setScanMsg(result.error || "扫描失败，已取得的清理项仍然保留。");
+        onScanResult?.(result, false);
+      }
       await load();
     } catch (e) {
       setScanStatus("error");
@@ -185,7 +229,7 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
         tailTimerRef.current = setTimeout(stopListening, TAIL_UNLISTEN_DELAY_MS);
       }
     }
-  }, [load]);
+  }, [load, onScanResult]);
 
   // task-062：托盘「立即扫描」→ App 递增 scanSignal → 这里触发一次扫描。
   // 用 ref 记住上次的值，避免「首次挂载就自动扫」（用户切到仪表盘不该自己跑起来）。
@@ -200,11 +244,11 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
   const scanning = scanStatus === "scanning";
 
   // task-063：取消扫描。只发一个标志位，不 await 扫描真的停下——
-  // 后端在下一个脚本开始前才检查，所以这里立刻把按钮切成「正在停止…」，
+  // 后端在模块之间及目录/条目遍历内部检查，这里立刻把按钮切成「正在停止…」，
   // 让用户知道点击生效了（否则会以为没反应而反复点）。
   const cancelScan = useCallback(async () => {
     setCancelling(true);
-    setScanMsg("正在停止…（当前脚本跑完后停止）");
+    setScanMsg("正在停止…（当前步骤检查取消后停止）");
     try {
       await api<boolean>("scan_cancel", {});
     } catch (e) {
@@ -242,7 +286,7 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
         </button>
 
         {/* task-063：取消扫描。只在扫描中显示，且不等待——点了立刻给反馈，
-            真正的停止发生在下一个脚本开始前（后端是脚本粒度检查取消标志）。 */}
+            真正的停止由后端在模块内/模块间检查取消标志。 */}
         {scanning && (
           <button
             onClick={cancelScan}
@@ -261,6 +305,12 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
             {cancelling ? "正在停止…" : "取消扫描"}
           </button>
         )}
+
+        {/* issue #55：如实说明一键全量扫描的覆盖范围，避免把 WinSxS 说成自动覆盖。 */}
+        <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>
+          一键全量扫描（只读）：应用缓存、系统临时与日志、已卸载残留、系统级大文件、注册表健康；
+          WinSxS 组件存储需在下方卡片手动分析。完成后自动进入清理结果页。
+        </div>
 
         {(scanning || scanStatus === "done") && progress && (
           <div style={{ marginTop: 12 }}>
@@ -300,6 +350,18 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
           >
             <div style={{ fontWeight: 600, marginBottom: 4 }}>扫描失败</div>
             <div style={{ fontSize: 13 }}>{scanMsg}</div>
+            {lastScanResult && onScanResult ? (
+              <button
+                onClick={() => onScanResult(lastScanResult, true)}
+                style={{ marginTop: 8 }}
+              >
+                查看已保留结果
+              </button>
+            ) : onViewResults ? (
+              <button onClick={onViewResults} style={{ marginTop: 8 }}>
+                查看清理列表
+              </button>
+            ) : null}
           </div>
         )}
       </div>
@@ -319,6 +381,20 @@ export default function Dashboard({ scanSignal = 0 }: { scanSignal?: number }) {
               <div style={{ background: "var(--border)", height: 28, width: 120, marginTop: 8 }} />
             </div>
           ))}
+        </div>
+      )}
+
+      {scanStatus === "cancelled" && (
+        <div style={{ marginTop: 12, color: "#b45309" }}>
+          <div>{scanMsg}</div>
+          {lastScanResult && onScanResult && (
+            <button
+              onClick={() => onScanResult(lastScanResult, true)}
+              style={{ marginTop: 8 }}
+            >
+              查看已取得结果
+            </button>
+          )}
         </div>
       )}
 

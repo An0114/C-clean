@@ -77,8 +77,23 @@ pub fn scan_rules(
     builtin_prefixes: &[String],
     selected: Option<&[char]>,
 ) -> Vec<ScanItem> {
+    scan_rules_with_cancel(rules, builtin_prefixes, selected, || false)
+}
+
+pub fn scan_rules_with_cancel<F>(
+    rules: &[UserRuleSpec],
+    builtin_prefixes: &[String],
+    selected: Option<&[char]>,
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     for rule in rules {
+        if is_cancelled() {
+            break;
+        }
         let root = match crate::ipc::commands::user_rules::static_root(&rule.pattern) {
             Some(r) => r,
             None => {
@@ -116,7 +131,7 @@ pub fn scan_rules(
         // 回调式遍历：一旦凑够条数就立刻停，不再把整棵树走完。
         // （先收集再过滤的写法在 `D:\Games\**` 这种规则下会把几十万个 PathBuf
         // 塞进内存，而且明明已经够数了还在读盘。）
-        for_each_file(&root, |path| {
+        for_each_file(&root, &mut is_cancelled, |path| {
             let path_str = path.to_string_lossy().to_string();
 
             // 1) 模式匹配
@@ -177,8 +192,9 @@ pub fn scan_rules(
 ///
 /// 显式栈而不是递归：用户规则的根可能很深（`D:\Games\**`），递归会爆栈。
 /// 每个目录内排序，保证输出确定（单测能稳定断言，用户看到的顺序也不随机）。
-fn for_each_file<F>(root: &Path, mut visit: F)
+fn for_each_file<C, F>(root: &Path, is_cancelled: &mut C, mut visit: F)
 where
+    C: FnMut() -> bool,
     F: FnMut(std::path::PathBuf) -> bool,
 {
     if !root.is_dir() {
@@ -186,13 +202,25 @@ where
     }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if is_cancelled() {
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             // 权限不足等：跳过该目录，不中断整条规则
             continue;
         };
-        let mut children: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let mut children: Vec<std::path::PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            if is_cancelled() {
+                return;
+            }
+            children.push(entry.path());
+        }
         children.sort();
         for child in children {
+            if is_cancelled() {
+                return;
+            }
             let Ok(md) = std::fs::symlink_metadata(&child) else {
                 continue;
             };

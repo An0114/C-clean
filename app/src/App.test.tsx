@@ -27,6 +27,7 @@ import {
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
 import { check } from "@tauri-apps/plugin-updater";
 import { invoke } from "@tauri-apps/api/core";
@@ -566,5 +567,65 @@ describe("tab 切换（task-072 方案模板）", () => {
     // 空列表也要给出可执行的下一步，而不是一片空白
     expect(screen.getByText(/还没有保存任何方案/)).toBeTruthy();
     expect(screen.queryByText("清理统计")).toBeNull();
+  });
+});
+
+// ============ ⑧ 一键扫描完成 → 结果中心（issue #55）============
+
+describe("一键扫描完成 → 结果中心（issue #55）", () => {
+  it("Dashboard 扫描成功后自动切换到清理页并展示全量扫描摘要", async () => {
+    const scanResult = {
+      sessionId: 88,
+      status: "finished",
+      summary: {
+        totalItems: 12,
+        totalBytes: 2048,
+        cancelled: false,
+        supplemental: {
+          residual: { registryItems: [], fileItems: [], totalBytes: 0 },
+          bigFiles: {
+            categories: [],
+            topFiles: [],
+            targetSpaces: [],
+            totalBytes: 0,
+            truncated: false,
+          },
+          registryHealth: {
+            runItems: [],
+            uninstallItems: [],
+            taskItems: [],
+            taskScanAvailable: true,
+          },
+          winsxsManual: true,
+        },
+      },
+      error: null,
+    };
+
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "scan_start") return Promise.resolve(ok(scanResult));
+      if (cmd === "audit_log_stats") {
+        return Promise.resolve(
+          ok({ totalBytesFreed: 0, successCount: 0, failedCount: 0, sessionCount: 0 })
+        );
+      }
+      if (cmd === "drive_list") return Promise.resolve(ok([]));
+      if (cmd === "cleanup_stats_trend") return Promise.resolve(ok([]));
+      if (cmd === "cleanup_list_pending") {
+        return Promise.resolve(ok({ items: [], total: 0, page: 1, pageSize: 100 }));
+      }
+      if (cmd === "get_prefs") return Promise.resolve(ok({ autoRestartOnClose: false }));
+      return Promise.resolve(ok(null));
+    }) as unknown as typeof invoke);
+
+    render(<App />);
+    fireEvent.click(await screen.findByText("开始扫描"));
+
+    expect(await screen.findByTestId("full-scan-results")).toBeInTheDocument();
+    expect(screen.getByText(/一键全量扫描结果 · 会话 #88/)).toBeInTheDocument();
+    expect(screen.getByText(/已入库清理项（应用缓存 \/ 系统临时与日志等）/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_list_pending")).toBe(true)
+    );
   });
 });

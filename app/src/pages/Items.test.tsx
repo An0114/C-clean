@@ -11,6 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import Items from "./Items";
+import type { FullScanResult } from "./Dashboard";
 
 // task-060：Items 现在会 listen("shutdown://progress") 显示关闭进度，
 // jsdom 里没有 Tauri 事件通道，必须打桩。
@@ -1248,5 +1249,69 @@ describe("issue #58：还原点结果展示与降级确认", () => {
     expect(retryCalls[0][1]).toEqual({ itemIds: [1] });
     expect(retryCalls[1][1]).toEqual({ itemIds: [1], skipRestorePoint: true });
     expect(screen.getByText(/本次未创建系统还原点（已按您的确认继续清理）/)).toBeInTheDocument();
+  });
+});
+
+// ===================== issue #55：一键全量扫描结果展示 =====================
+
+const FULL_SCAN_SUMMARY: FullScanResult = {
+  sessionId: 55,
+  status: "finished",
+  summary: {
+    totalItems: 12,
+    totalBytes: 2048,
+    cancelled: false,
+    supplemental: {
+      residual: { registryItems: [1], fileItems: [1, 2], totalBytes: 100 },
+      bigFiles: {
+        categories: [],
+        topFiles: [1, 2, 3],
+        targetSpaces: [],
+        totalBytes: 100,
+        truncated: false,
+      },
+      registryHealth: {
+        runItems: [1],
+        uninstallItems: [],
+        taskItems: [1, 2],
+        taskScanAvailable: true,
+      },
+      winsxsManual: true,
+    },
+  },
+  error: null,
+};
+
+describe("一键全量扫描结果摘要（issue #55）", () => {
+  it("完成态展示已入库清理项、只读维度摘要与 WinSxS 手动入口", async () => {
+    render(<Items fullScanResult={FULL_SCAN_SUMMARY} />);
+
+    const banner = await screen.findByTestId("full-scan-results");
+    expect(banner.textContent).toContain("一键全量扫描结果 · 会话 #55");
+    expect(banner.textContent).toContain("已入库清理项（应用缓存 / 系统临时与日志等）：12 项");
+    expect(banner.textContent).toContain("1 条注册表残留、2 条文件残留");
+    expect(banner.textContent).toContain("3 条地图结果");
+    expect(banner.textContent).toContain("注册表健康：3 条");
+    expect(banner.textContent).toContain(
+      "WinSxS 组件存储：需在仪表盘「Windows 组件存储」卡片手动分析",
+    );
+  });
+
+  it("取消态明确标注已保留结果，未扫描的维度不伪装成 0 条", async () => {
+    const cancelled: FullScanResult = {
+      ...FULL_SCAN_SUMMARY,
+      status: "cancelled",
+      summary: {
+        ...FULL_SCAN_SUMMARY.summary!,
+        cancelled: true,
+        supplemental: { winsxsManual: true },
+      },
+    };
+    render(<Items fullScanResult={cancelled} />);
+
+    const banner = await screen.findByTestId("full-scan-results");
+    expect(banner.textContent).toContain("扫描已取消，已扫描结果已保留");
+    expect(banner.textContent).toContain("已入库清理项（应用缓存 / 系统临时与日志等）：12 项");
+    expect(banner.textContent?.match(/未扫描（已取消或超出预算）/g)).toHaveLength(3);
   });
 });

@@ -33,6 +33,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { formatBytes } from "../utils/formatBytes";
 import { api, apiRaw } from "../utils/invoke";
+import type { FullScanResult } from "./Dashboard";
 import {
   describeDenial,
   formatBreakdownLine,
@@ -386,6 +387,7 @@ export interface PlanApplyPayload {
 }
 
 interface ItemsProps {
+  fullScanResult?: FullScanResult | null;
   /**
    * task-072：待应用的方案（一次性）。App 在「方案」页点「应用」后传入。
    *
@@ -400,6 +402,7 @@ interface ItemsProps {
 }
 
 export default function Items({
+  fullScanResult,
   planApply,
   onPlanConsumed,
   onSelectionChange,
@@ -1163,6 +1166,73 @@ export default function Items({
 
   return (
     <div>
+      {fullScanResult && (
+        <div
+          data-testid="full-scan-results"
+          style={{
+            marginBottom: 12,
+            padding: 12,
+            borderRadius: 6,
+            border: "1px solid var(--border)",
+            background: "var(--surface)",
+            color: "var(--text)",
+          }}
+        >
+          <div style={{ fontWeight: 600, marginBottom: 6 }}>
+            {fullScanResult.status === "finished"
+              ? "一键全量扫描结果"
+              : fullScanResult.status === "cancelled"
+              ? "扫描已取消，已扫描结果已保留"
+              : "扫描未完成，已扫描结果已保留"}
+            {fullScanResult.sessionId > 0 ? ` · 会话 #${fullScanResult.sessionId}` : ""}
+          </div>
+          {fullScanResult.summary ? (
+            <div style={{ fontSize: 12, lineHeight: 1.7 }}>
+              <div>
+                已入库清理项（应用缓存 / 系统临时与日志等）：
+                {fullScanResult.summary.totalItems} 项，
+                {formatBytes(fullScanResult.summary.totalBytes)}
+              </div>
+              <div>
+                已卸载残留：
+                {fullScanResult.summary.supplemental?.residual
+                  ? `${fullScanResult.summary.supplemental.residual.registryItems.length} 条注册表残留、${fullScanResult.summary.supplemental.residual.fileItems.length} 条文件残留`
+                  : "未扫描（已取消或超出预算）"}
+              </div>
+              <div>
+                系统级大文件：
+                {fullScanResult.summary.supplemental?.bigFiles
+                  ? `${fullScanResult.summary.supplemental.bigFiles.topFiles.length} 条地图结果${
+                      fullScanResult.summary.supplemental.bigFiles.truncated
+                        ? "（受预算限制，结果已截断）"
+                        : ""
+                    }`
+                  : "未扫描（已取消或超出预算）"}
+              </div>
+              <div>
+                注册表健康：
+                {fullScanResult.summary.supplemental?.registryHealth
+                  ? `${
+                      fullScanResult.summary.supplemental.registryHealth.runItems.length +
+                      fullScanResult.summary.supplemental.registryHealth.uninstallItems.length +
+                      fullScanResult.summary.supplemental.registryHealth.taskItems.length
+                    } 条`
+                  : "未扫描（已取消或超出预算）"}
+              </div>
+              <div>
+                WinSxS 组件存储：需在仪表盘「Windows 组件存储」卡片手动分析；清理仍需手动确认
+              </div>
+              {fullScanResult.error && (
+                <div style={{ color: "#b91c1c" }}>错误：{fullScanResult.error}</div>
+              )}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12 }}>
+              已保留清理列表中已扫描到的结果；只读维度未完成。
+            </div>
+          )}
+        </div>
+      )}
       {/* task-072：应用方案后的提示条。可关掉——它只是「刚才发生了什么」，
           不该一直占着版面。 */}
       {planNotice && (

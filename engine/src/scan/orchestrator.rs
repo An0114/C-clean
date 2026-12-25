@@ -63,11 +63,60 @@ const PREFETCH_SCRIPT: &str = "scan_prefetch.ps1";
 const BROWSER_CACHE_SCRIPT: &str = "scan_browser_cache.ps1";
 const DEV_CACHE_SCRIPT: &str = "scan_dev_cache.ps1";
 
+/// 一键全量扫描的产品维度（与 docs/PRD.md「六大清理维度」一一对应）。
+///
+/// 五个维度由 [`ScanOrchestrator::run_all`] 只读自动执行；WinSxS 需要管理员权限、
+/// DISM 分析以及手动确认清理，因此一键扫描只登记入口，不自动执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct FullScanDimension {
+    /// 维度标识，与 PRD 中的六维口径对应。
+    pub id: &'static str,
+    /// 一键扫描是否自动覆盖该维度。
+    pub automatic: bool,
+    /// 非自动维度的用户入口；自动维度为空。
+    pub manual_entry: &'static str,
+}
+
+/// 一键全量扫描覆盖的六大维度。`automatic == false` 的维度必须显式给出入口，
+/// 不能在 UI 或文档里夸大成自动覆盖。
+pub const FULL_SCAN_DIMENSIONS: &[FullScanDimension] = &[
+    FullScanDimension {
+        id: "application_cache",
+        automatic: true,
+        manual_entry: "",
+    },
+    FullScanDimension {
+        id: "system_temp_logs",
+        automatic: true,
+        manual_entry: "",
+    },
+    FullScanDimension {
+        id: "winsxs",
+        automatic: false,
+        manual_entry: "dashboard.winsxs",
+    },
+    FullScanDimension {
+        id: "uninstalled_residuals",
+        automatic: true,
+        manual_entry: "",
+    },
+    FullScanDimension {
+        id: "system_large_files",
+        automatic: true,
+        manual_entry: "",
+    },
+    FullScanDimension {
+        id: "registry_health",
+        automatic: true,
+        manual_entry: "",
+    },
+];
+
 /// 一个盘的扫描统计（task-077）。
 ///
 /// **数据来源是 DB 而不是内存累加**：`run_all` 结束时按 `session_id` 查一次
 /// `cleanup_item`，与五个 Rust 模块的入库结果保持一致。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveStat {
     /// 盘符字母，大写。
@@ -78,8 +127,9 @@ pub struct DriveStat {
     pub bytes: i64,
 }
 
-/// 5 个脚本跑完的汇总。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Built-in cleanup modules and their partial scan results.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrchestratorSummary {
     /// 累计成功入库的 item 数。
     pub total_items: i64,
@@ -98,6 +148,37 @@ pub struct OrchestratorSummary {
     pub cancelled: bool,
     /// task-077：按盘汇总（含被选中但 0 项的盘，前端要显示「D: 0 项」）。
     pub per_drive: Vec<DriveStat>,
+    /// Supplemental read only scans outside the cleanup item list.
+    #[serde(default)]
+    pub supplemental: Option<SupplementalScanSummary>,
+}
+
+/// 不写入 `cleanup_item` 的只读维度结果。
+///
+/// 一键全量扫描启用时，这里至少会返回 `winsxs_manual = true`；某个维度在取消前
+/// 尚未开始时对应字段为 `None`，前端据此区分「0 条」与「未扫描」。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplementalScanSummary {
+    pub residual: Option<crate::scan::residual::ResidualReport>,
+    pub big_files: Option<crate::scan::big_files::BigFilesReport>,
+    pub registry_health: Option<crate::scan::registry_health::RegistryHealthReport>,
+    /// WinSxS 分析保留为单独的用户触发提权入口（仪表盘「Windows 组件存储」卡片）。
+    pub winsxs_manual: bool,
+}
+
+/// `scan_start` 命令返回给前端的完整扫描结果（issue #55）。
+///
+/// 放在 engine 而不是 Tauri 壳：壳 crate 没有直接依赖 serde，且前端结果页的
+/// 字段语义属于扫描契约，应与 [`OrchestratorSummary`] 一起维护与测试。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanStartResult {
+    pub session_id: i64,
+    /// `finished` / `cancelled` / `failed`。
+    pub status: &'static str,
+    pub summary: Option<OrchestratorSummary>,
+    pub error: Option<String>,
 }
 
 /// orchestrator 级错误：5 个脚本全部失败。
@@ -113,13 +194,8 @@ pub struct ScanOrchestrator<'conn, 'emitter> {
     session_id: i64,
     conn: &'conn Connection,
     emitter: &'emitter dyn ProgressEmitter,
-    /// task-063：取消标志。`scan_cancel` 命令把它置 true，`run_all` 在每个脚本
-    /// 开始前检查——**脚本粒度**取消（不打断正在跑的 ps1 子进程）。
-    ///
-    /// 为什么不做进程级中断：要 kill 正在跑的 PowerShell 子进程，得把 pid 从
-    /// `ScanRunner` 一路传出来并调 `TerminateProcess`，而且 ps1 已经写入 DB 的
-    /// 部分结果还得回滚。脚本粒度取消已经能让用户「立刻看到停止」，
-    /// 代价是当前脚本会跑完（通常几秒）。
+    /// issue #55：取消标志。`scan_cancel` 命令把它置 true 后，`run_all` 在模块之间
+    /// 以及各模块的目录/条目遍历中都会检查它；取消时保留已收集到的结果。
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// task-077：本次要扫的盘符（大写）。`None` = 全部固定盘。
     ///
@@ -139,6 +215,7 @@ pub struct ScanOrchestrator<'conn, 'emitter> {
     /// 降级兜底（`xxx::scan()`），宁可多一份路径常量也不让扫描整块失效。
     /// 主路径（App/CLI 加载成功）一定走这里，实现「同一规则只在 JSON 维护一份」。
     system_rules: Option<CacheRules>,
+    supplemental_scans: bool,
 }
 
 impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
@@ -156,6 +233,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             drives: None,
             builtin_prefixes: Vec::new(),
             system_rules: None,
+            supplemental_scans: false,
         }
     }
 
@@ -165,6 +243,13 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// 规则库读不出来时扫描照常，而不是整块报告「规则缺失」。
     pub fn with_system_rules(mut self, rules: CacheRules) -> Self {
         self.system_rules = Some(rules);
+        self
+    }
+
+    /// 启用一键全量扫描的只读维度：已卸载残留、系统级大文件、注册表健康。
+    /// WinSxS 仍由仪表盘卡片手动触发，不在此自动执行。
+    pub fn with_supplemental_scans(mut self, enabled: bool) -> Self {
+        self.supplemental_scans = enabled;
         self
     }
 
@@ -254,30 +339,37 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             }
         }
         let total = plan.len();
+        let module_span_end = self.module_span_end();
 
         for (idx, name) in plan.iter().enumerate() {
-            // task-063：每个脚本开始前检查取消。已扫描到的结果保留在 DB 里
+            // task-063：每个模块开始前检查取消。已扫描到的结果保留在 DB 里
             // （cleanup_item 的行不删），前端刷新就能看到。
             if self.is_cancelled() {
                 eprintln!("[orchestrator] 用户取消扫描，停在脚本 {name} 之前");
                 summary.cancelled = true;
                 break;
             }
-            // 第 idx 个脚本分到的百分比区间 [from, to]（N 个脚本时依次是 0-100/N、...）。
-            // total 已在上面保证 > 0（空计划直接走下面的 Ok 分支）。
-            let from = (idx * 100 / total) as u8;
-            let to = ((idx + 1) * 100 / total) as u8;
+            // 第 idx 个模块分到的百分比区间 [from, to]，按实际模块数切分。
+            // 启用全量维度时给附加步骤和只读维度预留 55~100。
+            let from = (idx * usize::from(module_span_end) / total) as u8;
+            let to = ((idx + 1) * usize::from(module_span_end) / total) as u8;
 
             // task-077：条目级过滤——只保留落在选中盘上的条目。
             let items = self.rust_module_items(name);
             let items = self.filter_by_selected_drives(name, items);
             self.run_rust_module(name, items, from, to, &mut summary);
+            if self.is_cancelled() {
+                summary.cancelled = true;
+                break;
+            }
         }
 
         // task-078：用户自定义规则（DB 驱动，不是 ps1 模块，也不是 Rust 内置模块）。
         // 必须在「全失败」判定**之前**跑：只有用户规则有产出时，整体也算成功。
         if !self.is_cancelled() {
             self.run_user_rules(&mut summary);
+        } else {
+            summary.cancelled = true;
         }
 
         // task-083：软件感知扫描（数据驱动，同 user_rules，不走 SCRIPTS 循环）。
@@ -291,6 +383,8 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // （后台自动扫描是同一进程，天然一起生效）。
         if !self.is_cancelled() && software_awareness_enabled() {
             self.run_software_cache(scripts_dir, &mut summary);
+        } else if self.is_cancelled() {
+            summary.cancelled = true;
         }
 
         // task-084 B5：Gradle / Maven 依赖缓存（独立开关的追加步骤，同 user_rules /
@@ -298,6 +392,8 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // 依赖，绝不默认纳入扫描。
         if !self.is_cancelled() && crate::prefs::get_dev_cache_gradle_maven(self.conn) {
             self.run_gradle_maven_cache(&mut summary);
+        } else if self.is_cancelled() {
+            summary.cancelled = true;
         }
 
         // task-084 C1：跨用户缓存扫描（枚举 C:\Users\*，逐个可读用户跑 Temp 缓存）。
@@ -309,11 +405,28 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // 在枚举阶段就跳过并记了日志。
         if !self.is_cancelled() {
             self.run_multi_user_cache(&mut summary);
+        } else {
+            summary.cancelled = true;
+        }
+
+        if self.supplemental_scans {
+            if summary.cancelled {
+                // 保留 WinSxS 的手动入口说明；只读维度仍为 None 表示尚未扫描。
+                summary.supplemental = Some(SupplementalScanSummary {
+                    winsxs_manual: true,
+                    ..Default::default()
+                });
+            } else {
+                self.run_supplemental_scans(&mut summary);
+            }
+        }
+        if self.is_cancelled() {
+            summary.cancelled = true;
         }
 
         // task-077：全部被跳过 = 用户选了没有扫描目标的盘，这是**合法结果**（0 项），
         // 不是失败。只有「计划内有模块、且一个都没成功」才算全失败。
-        if !plan.is_empty() && summary.scripts_succeeded.is_empty() {
+        if !summary.cancelled && !plan.is_empty() && summary.scripts_succeeded.is_empty() {
             return Err(OrchestratorError::AllScriptsFailed(total));
         }
 
@@ -322,8 +435,75 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
 
         // 收尾：无论最后一个脚本是否成功，只要整体算成功就补一条 100%。
         // 必须 force——普通 emit 会被节流吞（task-053 G7.2）。
-        self.emit_force_progress(100, "done", summary.total_items as u64);
+        if !summary.cancelled {
+            self.emit_force_progress(100, "done", summary.total_items as u64);
+        }
         Ok(summary)
+    }
+
+    /// 模块进度预留的终点：启用全量只读维度时为附加步骤和三个维度留出 45%。
+    fn module_span_end(&self) -> u8 {
+        if self.supplemental_scans {
+            55
+        } else {
+            // 不启用全量只读维度时保持原有 5 个模块 0..100 的槽位契约，
+            // 附加步骤仍落在 95..100（与历史行为一致）。
+            100
+        }
+    }
+
+    /// 附加步骤（用户规则 / 软件缓存 / Gradle / 跨用户 Temp）共用的进度槽位。
+    fn addon_span(&self) -> (u8, u8) {
+        if self.supplemental_scans {
+            (55, 60)
+        } else {
+            (95, 100)
+        }
+    }
+
+    /// 一键全量扫描的三个只读维度 + WinSxS 手动入口标记。
+    ///
+    /// 每个维度开始前和遍历内部都读取消标志；取消后未开始的维度保持 `None`，
+    /// 已取得的部分结果原样保留。
+    fn run_supplemental_scans(&self, summary: &mut OrchestratorSummary) {
+        let cancel = self.cancel.clone();
+        let mut is_cancelled = || cancel_requested(&cancel);
+        let mut supplemental = SupplementalScanSummary {
+            winsxs_manual: true,
+            ..Default::default()
+        };
+
+        if !is_cancelled() {
+            self.emit_progress(60, "residual", summary.total_items as u64);
+            supplemental.residual = Some(crate::scan::residual::scan_all_with_cancel(
+                &mut is_cancelled,
+            ));
+            self.emit_progress(75, "residual_done", summary.total_items as u64);
+        }
+        if !is_cancelled() {
+            self.emit_progress(75, "big_files", summary.total_items as u64);
+            let opts = crate::scan::big_files::TopFilesOptions::default();
+            supplemental.big_files = Some(match self.drives.as_deref() {
+                Some(drives) => {
+                    crate::scan::big_files::scan_drives_with_cancel(drives, opts, &mut is_cancelled)
+                }
+                None => {
+                    crate::scan::big_files::scan_all_drives_with_cancel(opts, &mut is_cancelled)
+                }
+            });
+            self.emit_progress(88, "big_files_done", summary.total_items as u64);
+        }
+        if !is_cancelled() {
+            self.emit_progress(88, "registry_health", summary.total_items as u64);
+            let tasks_dir =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let tasks_dir = Path::new(&tasks_dir).join("System32").join("Tasks");
+            supplemental.registry_health = Some(
+                crate::scan::registry_health::scan_all_with_cancel(&tasks_dir, &mut is_cancelled),
+            );
+            self.emit_progress(98, "registry_health_done", summary.total_items as u64);
+        }
+        summary.supplemental = Some(supplemental);
     }
 
     /// task-083：软件感知扫描（枚举已装软件 → 扫其缓存 → 入库）。
@@ -342,8 +522,13 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     fn run_software_cache(&self, scripts_dir: &Path, summary: &mut OrchestratorSummary) {
         let rules = load_software_rules(scripts_dir);
         let inventory = crate::scan::software_enum::enumerate_installed();
-        let items =
-            crate::scan::modules::software_cache::scan(&inventory, &rules, &self.builtin_prefixes);
+        let cancel = self.cancel.clone();
+        let items = crate::scan::modules::software_cache::scan_with_cancel(
+            &inventory,
+            &rules,
+            &self.builtin_prefixes,
+            || cancel_requested(&cancel),
+        );
 
         // 条目级盘过滤：与内置模块同一口径，不依赖脚本名（本步骤没有脚本名）
         let items: Vec<_> = items
@@ -366,8 +551,9 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             return;
         }
 
+        let (from, to) = self.addon_span();
         let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(95, 100);
+            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -377,7 +563,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
                 // 「是否全失败」。软件缓存是数据驱动的附加步骤，不是脚本——
                 // 把它算进去会让「5 个模块」的既有契约变成 6 个，也会让
                 // 附加能力失败时整次扫描被误判为失败。这里只累加数量 + 记日志。
-                self.emit_progress(100, "software_cache", summary.total_items as u64);
+                self.emit_progress(to, "software_cache", summary.total_items as u64);
             }
             Err(e) => {
                 // 附加能力失败不该拖垮整次扫描（与 user_rules 读失败的处理同口径）
@@ -429,10 +615,12 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             })
             .collect();
 
-        let items = crate::scan::modules::user_rules::scan_rules(
+        let cancel = self.cancel.clone();
+        let items = crate::scan::modules::user_rules::scan_rules_with_cancel(
             &specs,
             &self.builtin_prefixes,
             self.drives.as_deref(),
+            || cancel_requested(&cancel),
         );
         eprintln!(
             "[orchestrator] user_rules: {} 条启用规则 → {} 项",
@@ -440,10 +628,10 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             items.len()
         );
 
-        // 进度：5 个内置模块已经铺满 0~100，用户规则是追加的一步，
-        // 用 95~100 这一段做条目内插值，收尾仍由 emit_force(100) 兜住。
+        // 进度：用户规则是追加步骤，使用 addon_span（随是否启用全量只读维度调整）。
+        let (from, to) = self.addon_span();
         let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(95, 100);
+            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -451,7 +639,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
                 // 复用 scripts_succeeded 承载「跑成功的模块名」——它不是脚本，
                 // 但语义一致（这个汇总字段的名字是 task-013 的历史遗留）。
                 summary.scripts_succeeded.push("user_rules".to_string());
-                self.emit_progress(100, "user_rules", summary.total_items as u64);
+                self.emit_progress(to, "user_rules", summary.total_items as u64);
             }
             Err(e) => {
                 eprintln!("[orchestrator] user_rules 入库失败: {e}");
@@ -469,7 +657,10 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// 槽位、不 push 到 `scripts_succeeded` / `scripts_failed`——这样附加能力失败时
     /// 不会让「5 个模块」的全失败判定被多一个来源误伤。只累加数量并记日志。
     fn run_gradle_maven_cache(&self, summary: &mut OrchestratorSummary) {
-        let items = crate::scan::modules::dev_cache::scan_gradle_maven();
+        let cancel = self.cancel.clone();
+        let items = crate::scan::modules::dev_cache::scan_gradle_maven_with_cancel(|| {
+            cancel_requested(&cancel)
+        });
 
         // 条目级盘过滤：与内置模块 / software_cache 同一口径。
         let items: Vec<_> = items
@@ -487,13 +678,14 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             return;
         }
 
+        let (from, to) = self.addon_span();
         let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(95, 100);
+            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
                 summary.total_bytes += s.total_bytes;
-                self.emit_progress(100, "gradle_maven", summary.total_items as u64);
+                self.emit_progress(to, "gradle_maven", summary.total_items as u64);
             }
             Err(e) => {
                 eprintln!("[orchestrator] gradle_maven 入库失败，已跳过: {e}");
@@ -531,6 +723,9 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         let mut items: Vec<crate::scan::modules::ScanItem> = Vec::new();
         let mut skipped: Vec<&str> = Vec::new();
         for p in &profiles {
+            if self.is_cancelled() {
+                break;
+            }
             if p.username == current {
                 continue;
             }
@@ -540,11 +735,12 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
                 .join("Temp");
             // 枚举已判定 cache_readable，这里只是路径兜底。列目录失败的直接跳过。
             let found = match std::fs::read_dir(&temp) {
-                Ok(_) => crate::scan::modules::scan_dir(
+                Ok(_) => crate::scan::modules::scan_dir_with_cancel(
                     &temp,
                     "temp",
                     "user_temp",
                     1, // L1：Temp 目录下的缓存，可安全清理
+                    || self.is_cancelled(),
                 ),
                 Err(_) => {
                     skipped.push(&p.username);
@@ -568,13 +764,14 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         if items.is_empty() {
             return;
         }
+        let (from, to) = self.addon_span();
         let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(95, 100);
+            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
                 summary.total_bytes += s.total_bytes;
-                self.emit_progress(100, "multi_user", summary.total_items as u64);
+                self.emit_progress(to, "multi_user", summary.total_items as u64);
             }
             Err(e) => {
                 eprintln!("[orchestrator] multi_user 入库失败，已跳过: {e}");
@@ -726,12 +923,16 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// 成对出现，抽出来避免每个分支写一遍相同的 `if`。返回类型用完整路径，
     /// 避免再为这个内部辅助补 `use`。
     #[allow(clippy::type_complexity)]
-    fn builtin_scan(
+    fn builtin_scan<F, G>(
         rules: Option<&CacheRules>,
         conn: &Connection,
-        from_rules: fn(&CacheRules, &Connection) -> Vec<crate::scan::modules::ScanItem>,
-        fallback: fn() -> Vec<crate::scan::modules::ScanItem>,
-    ) -> Vec<crate::scan::modules::ScanItem> {
+        from_rules: F,
+        fallback: G,
+    ) -> Vec<crate::scan::modules::ScanItem>
+    where
+        F: FnOnce(&CacheRules, &Connection) -> Vec<crate::scan::modules::ScanItem>,
+        G: FnOnce() -> Vec<crate::scan::modules::ScanItem>,
+    {
         match rules {
             Some(r) => from_rules(r, conn),
             None => fallback(),
@@ -743,36 +944,69 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     fn rust_module_items(&self, name: &str) -> Vec<crate::scan::modules::ScanItem> {
         let rules = self.system_rules.as_ref();
         let conn = self.conn;
+        let cancel = self.cancel.clone();
         match name {
             TEMP_SCRIPT => Self::builtin_scan(
                 rules,
                 conn,
-                crate::scan::modules::temp::scan_from_rules_cached,
-                crate::scan::modules::temp::scan,
+                |r, c| {
+                    crate::scan::modules::temp::scan_from_rules_cached_with_cancel(r, c, || {
+                        cancel_requested(&cancel)
+                    })
+                },
+                || crate::scan::modules::temp::scan_with_cancel(|| cancel_requested(&cancel)),
             ),
             PREFETCH_SCRIPT => Self::builtin_scan(
                 rules,
                 conn,
-                crate::scan::modules::prefetch::scan_from_rules_cached,
-                crate::scan::modules::prefetch::scan,
+                |r, c| {
+                    crate::scan::modules::prefetch::scan_from_rules_cached_with_cancel(r, c, || {
+                        cancel_requested(&cancel)
+                    })
+                },
+                || crate::scan::modules::prefetch::scan_with_cancel(|| cancel_requested(&cancel)),
             ),
             BROWSER_CACHE_SCRIPT => Self::builtin_scan(
                 rules,
                 conn,
-                crate::scan::modules::browser_cache::scan_from_rules_cached,
-                crate::scan::modules::browser_cache::scan,
+                |r, _| {
+                    crate::scan::modules::browser_cache::scan_from_rules_with_cancel(r, || {
+                        cancel_requested(&cancel)
+                    })
+                },
+                || {
+                    crate::scan::modules::browser_cache::scan_with_cancel(|| {
+                        cancel_requested(&cancel)
+                    })
+                },
             ),
             DEV_CACHE_SCRIPT => Self::builtin_scan(
                 rules,
                 conn,
-                crate::scan::modules::dev_cache::scan_from_rules_cached,
-                crate::scan::modules::dev_cache::scan,
+                |r, c| {
+                    crate::scan::modules::dev_cache::scan_from_rules_cached_with_cancel(
+                        r,
+                        c,
+                        || cancel_requested(&cancel),
+                    )
+                },
+                || crate::scan::modules::dev_cache::scan_with_cancel(|| cancel_requested(&cancel)),
             ),
             WINDOWS_UPDATE_SCRIPT => Self::builtin_scan(
                 rules,
                 conn,
-                crate::scan::modules::windows_update::scan_from_rules_cached,
-                crate::scan::modules::windows_update::scan,
+                |r, c| {
+                    crate::scan::modules::windows_update::scan_from_rules_cached_with_cancel(
+                        r,
+                        c,
+                        || cancel_requested(&cancel),
+                    )
+                },
+                || {
+                    crate::scan::modules::windows_update::scan_with_cancel(|| {
+                        cancel_requested(&cancel)
+                    })
+                },
             ),
             _ => unreachable!("未知内置扫描模块: {name}"),
         }
@@ -1298,5 +1532,82 @@ mod tests {
         let tagged = it.clone().with_username("Bob");
         assert_eq!(tagged.username.as_deref(), Some("Bob"));
         assert_eq!(it.username, None, "with_username 不得原地改原条目");
+    }
+
+    // ===== issue #55：六维全量扫描契约 =====
+
+    #[test]
+    fn full_scan_dimensions_are_six_unique_with_winsxs_manual() {
+        let ids: Vec<&str> = FULL_SCAN_DIMENSIONS.iter().map(|d| d.id).collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(ids.len(), 6, "一键全量扫描必须恰好声明六个维度: {ids:?}");
+        assert_eq!(unique.len(), 6, "六维标识不得重复: {ids:?}");
+
+        for expected in [
+            "application_cache",
+            "system_temp_logs",
+            "winsxs",
+            "uninstalled_residuals",
+            "system_large_files",
+            "registry_health",
+        ] {
+            assert!(ids.contains(&expected), "缺少 PRD 维度 {expected}");
+        }
+
+        let winsxs = FULL_SCAN_DIMENSIONS
+            .iter()
+            .find(|d| d.id == "winsxs")
+            .expect("必须登记 WinSxS 维度");
+        assert!(
+            !winsxs.automatic,
+            "WinSxS 需要管理员权限与 DISM，一键扫描不得宣称为自动覆盖"
+        );
+        assert!(
+            !winsxs.manual_entry.is_empty(),
+            "非自动维度必须给出明确的手动入口"
+        );
+        for d in FULL_SCAN_DIMENSIONS.iter().filter(|d| d.id != "winsxs") {
+            assert!(d.automatic, "{} 应纳入只读自动扫描", d.id);
+            assert!(d.manual_entry.is_empty(), "自动维度不应登记手动入口");
+        }
+    }
+
+    #[test]
+    fn full_scan_progress_spans_leave_room_for_supplemental_dimensions() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let emitter = crate::ipc::progress::NoopEmitter;
+
+        let classic = ScanOrchestrator::new(1, &conn, &emitter);
+        assert_eq!(
+            classic.module_span_end(),
+            100,
+            "非全量模式必须保持原有模块 0..100 的进度槽位"
+        );
+        assert_eq!(classic.addon_span(), (95, 100));
+
+        let full = ScanOrchestrator::new(1, &conn, &emitter).with_supplemental_scans(true);
+        assert_eq!(full.module_span_end(), 55);
+        assert_eq!(full.addon_span(), (55, 60));
+    }
+
+    #[test]
+    fn scan_start_result_serializes_frontend_contract() {
+        let result = ScanStartResult {
+            session_id: 7,
+            status: "finished",
+            summary: Some(OrchestratorSummary {
+                total_items: 2,
+                total_bytes: 64,
+                ..Default::default()
+            }),
+            error: None,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["sessionId"], 7);
+        assert_eq!(json["status"], "finished");
+        assert_eq!(json["summary"]["totalItems"], 2);
+        assert!(json["error"].is_null());
     }
 }

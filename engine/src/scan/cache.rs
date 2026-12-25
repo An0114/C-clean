@@ -31,7 +31,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection};
 
-use super::modules::{scan_dir, ScanItem};
+use super::modules::{scan_dir_with_cancel, ScanItem};
 
 /// 扫描一个根目录；签名未变则复用上次结果。
 ///
@@ -43,9 +43,26 @@ pub fn scan_dir_cached(
     category: &str,
     risk_level: i64,
 ) -> Vec<ScanItem> {
+    scan_dir_cached_with_cancel(conn, root, module_code, category, risk_level, || false)
+}
+
+pub fn scan_dir_cached_with_cancel<F>(
+    conn: &Connection,
+    root: &Path,
+    module_code: &str,
+    category: &str,
+    risk_level: i64,
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
+    if is_cancelled() {
+        return Vec::new();
+    }
     // 根不存在：不缓存。目录后来被创建时能立刻扫到，不会被「missing 签名」骗过去。
     if !root.is_dir() {
-        return scan_dir(root, module_code, category, risk_level);
+        return scan_dir_with_cancel(root, module_code, category, risk_level, is_cancelled);
     }
 
     let key = format!(
@@ -63,7 +80,10 @@ pub fn scan_dir_cached(
         return items;
     }
 
-    let items = scan_dir(root, module_code, category, risk_level);
+    let items = scan_dir_with_cancel(root, module_code, category, risk_level, &mut is_cancelled);
+    if is_cancelled() {
+        return items;
+    }
     if let Err(e) = save(conn, &key, &sig, &items) {
         // 缓存写失败只影响下次是否复用，绝不能影响本次扫描结果。
         eprintln!("[scan-cache] {module_code} 写入失败（忽略）: {e}");
