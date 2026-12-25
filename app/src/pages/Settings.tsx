@@ -42,6 +42,9 @@ interface RollbackResult {
 // task-057：用户偏好（与 engine::prefs::Prefs serde camelCase 对齐）。
 interface Prefs {
   autoRestartOnClose: boolean;
+  // issue #57：自动检查全部默认关闭，只有显式开启才产生启动/进页网络请求。
+  autoCheckAppUpdates: boolean;
+  autoCheckRulesUpdates: boolean;
   // task-058：重启白名单（进程映像名，支持 `*` 通配）。空数组 = 不限制。
   restartWhitelist: string[];
   // task-061：主题三态。默认 "system"（跟随系统）。
@@ -155,6 +158,8 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
   // task-057：用户偏好（默认 false，与后端 fail-closed 一致）。
   const [prefs, setPrefs] = useState<Prefs>({
     autoRestartOnClose: false,
+    autoCheckAppUpdates: false,
+    autoCheckRulesUpdates: false,
     restartWhitelist: [],
     // task-061：默认跟随系统（与后端缺行时的默认值一致）。
     theme: "system",
@@ -260,6 +265,8 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
         const si = p?.autoScanInterval;
         setPrefs({
           autoRestartOnClose: Boolean(p?.autoRestartOnClose),
+          autoCheckAppUpdates: p?.autoCheckAppUpdates === true,
+          autoCheckRulesUpdates: p?.autoCheckRulesUpdates === true,
           restartWhitelist: wl,
           theme: th === "light" || th === "dark" || th === "system" ? th : "system",
           autoScanEnabled: Boolean(p?.autoScanEnabled),
@@ -316,6 +323,38 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
       } catch (e) {
         // 回滚 UI。
         setPrefs((p) => ({ ...p, autoRestartOnClose: !next }));
+        setToast({ ok: false, text: `保存设置失败：${String(e)}` });
+      } finally {
+        setPrefsSaving(false);
+      }
+    },
+    [savePrefs]
+  );
+
+  const onToggleAutoCheckAppUpdates = useCallback(
+    async (next: boolean) => {
+      setPrefs((p) => ({ ...p, autoCheckAppUpdates: next }));
+      setPrefsSaving(true);
+      try {
+        await savePrefs({ autoCheckAppUpdates: next });
+      } catch (e) {
+        setPrefs((p) => ({ ...p, autoCheckAppUpdates: !next }));
+        setToast({ ok: false, text: `保存设置失败：${String(e)}` });
+      } finally {
+        setPrefsSaving(false);
+      }
+    },
+    [savePrefs]
+  );
+
+  const onToggleAutoCheckRulesUpdates = useCallback(
+    async (next: boolean) => {
+      setPrefs((p) => ({ ...p, autoCheckRulesUpdates: next }));
+      setPrefsSaving(true);
+      try {
+        await savePrefs({ autoCheckRulesUpdates: next });
+      } catch (e) {
+        setPrefs((p) => ({ ...p, autoCheckRulesUpdates: !next }));
         setToast({ ok: false, text: `保存设置失败：${String(e)}` });
       } finally {
         setPrefsSaving(false);
@@ -510,7 +549,7 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
   }, []);
 
   // 启动时拉一次：拿当前版本 + 是否有更新。
-  const check = useCallback(async (withToast = false) => {
+  const check = useCallback(async (withToast = false, silent = false) => {
     setPhase("checking");
     setMsg("");
     setToast(null);
@@ -525,15 +564,21 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
         });
       }
     } catch (e) {
-      setInfo(null);
-      setMsg(String(e));
-      setPhase("error");
+      if (silent) {
+        setPhase("idle");
+      } else {
+        setInfo(null);
+        setMsg(String(e));
+        setPhase("error");
+      }
     }
   }, []);
 
   useEffect(() => {
-    check();
-  }, [check]);
+    // Rules check is automatic only when explicitly enabled. The button above always
+    // calls check(true) directly, so manual checks remain available.
+    if (prefs.autoCheckRulesUpdates) void check(false, true);
+  }, [check, prefs.autoCheckRulesUpdates]);
 
   // task-044：刷新「是否有 .bak」状态（启动时 + 应用/回滚后）。
   const refreshHasBak = useCallback(async () => {
@@ -807,6 +852,18 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
       {/* task-035：应用自更新卡片（tauri updater） */}
       <h2 style={{ margin: "24px 0 12px", fontSize: 16 }}>应用更新</h2>
       <div style={cardStyle}>
+        <div style={{ ...rowStyle, alignItems: "flex-start" }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 13, fontWeight: 600 }}>自动检查应用更新</div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.5 }}>
+              启动时在后台检查 GitHub Releases，不影响启动。关闭后可能错过安全更新；仍可手动检查。默认关闭。
+            </div>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: prefsSaving ? "wait" : "pointer", whiteSpace: "nowrap" }}>
+            <input type="checkbox" aria-label="自动检查应用更新" checked={prefs.autoCheckAppUpdates} disabled={prefsSaving} onChange={(e) => onToggleAutoCheckAppUpdates(e.target.checked)} />
+            <span style={{ fontSize: 12, color: "var(--text)" }}>{prefs.autoCheckAppUpdates ? "已开启" : "已关闭"}</span>
+          </label>
+        </div>
         <div style={rowStyle}>
           <span>更新状态</span>
           <span
@@ -858,6 +915,21 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
               {appPhase === "downloading" ? "安装中…" : "立即更新并重启"}
             </button>
           )}
+        </div>
+      </div>
+
+      <div style={{ ...cardStyle, marginTop: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16 }}>
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 600 }}>自动检查规则库更新</div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.5 }}>
+              打开设置页时在后台检查规则库。关闭后仍可手动检查；规则更新可能包含重要安全规则。默认关闭。
+            </div>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: prefsSaving ? "wait" : "pointer", whiteSpace: "nowrap" }}>
+            <input type="checkbox" aria-label="自动检查规则库更新" checked={prefs.autoCheckRulesUpdates} disabled={prefsSaving} onChange={(e) => onToggleAutoCheckRulesUpdates(e.target.checked)} />
+            <span style={{ fontSize: 12, color: "var(--text)" }}>{prefs.autoCheckRulesUpdates ? "已开启" : "已关闭"}</span>
+          </label>
         </div>
       </div>
 
@@ -965,6 +1037,7 @@ export default function Settings({ onUpdateFound, onThemeChange }: SettingsProps
           <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: prefsSaving ? "wait" : "pointer" }}>
             <input
               type="checkbox"
+              aria-label="自动重启被关闭的进程"
               checked={prefs.autoRestartOnClose}
               disabled={prefsSaving}
               onChange={(e) => onToggleAutoRestart(e.target.checked)}

@@ -56,9 +56,12 @@ function makeUpdate(version = "0.1.7") {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  mockedInvoke.mockResolvedValue(
-    ok({ totalBytesFreed: 0, successCount: 0, failedCount: 0, sessionCount: 0 }) as never
-  );
+  mockedInvoke.mockImplementation(((cmd: string) => {
+    if (cmd === "get_prefs") return Promise.resolve(ok({ autoCheckAppUpdates: true }));
+    return Promise.resolve(
+      ok({ totalBytesFreed: 0, successCount: 0, failedCount: 0, sessionCount: 0 })
+    );
+  }) as never);
 });
 
 afterEach(() => {
@@ -279,6 +282,62 @@ describe("App 更新 banner", () => {
     expect(await screen.findByText("安装中，即将重启…")).toBeInTheDocument();
     const btn = screen.getByText("安装中…");
     expect(btn).toBeDisabled();
+  });
+});
+
+describe("App 启动应用更新检查开关（issue #57）", () => {
+  it("显式开启时启动检查应用更新", async () => {
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "get_prefs") return Promise.resolve(ok({ autoCheckAppUpdates: true }));
+      return Promise.resolve(ok(null));
+    }) as never);
+    mockedCheck.mockResolvedValue(null as never);
+
+    render(<App />);
+
+    await waitFor(() => expect(mockedCheck).toHaveBeenCalledTimes(1));
+  });
+
+  it("自动检查离线失败时静默，不显示错误弹窗", async () => {
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "get_prefs") return Promise.resolve(ok({ autoCheckAppUpdates: true }));
+      return Promise.resolve(ok(null));
+    }) as never);
+    mockedCheck.mockRejectedValue(new Error("offline"));
+    const alertSpy = vi.spyOn(window, "alert");
+
+    render(<App />);
+
+    await waitFor(() => expect(mockedCheck).toHaveBeenCalledTimes(1));
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText(/更新失败/)).not.toBeInTheDocument();
+    alertSpy.mockRestore();
+  });
+
+  it("关闭或无法读取偏好时跳过请求并保持静默", async () => {
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "get_prefs") return Promise.resolve(ok({ autoCheckAppUpdates: false }));
+      return Promise.resolve(ok(null));
+    }) as never);
+    const alertSpy = vi.spyOn(window, "alert");
+
+    render(<App />);
+
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("get_prefs", {}));
+    expect(mockedCheck).not.toHaveBeenCalled();
+    expect(alertSpy).not.toHaveBeenCalled();
+
+    cleanup();
+    vi.clearAllMocks();
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "get_prefs") return Promise.reject(new Error("offline"));
+      return Promise.resolve(ok(null));
+    }) as never);
+    render(<App />);
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("get_prefs", {}));
+    expect(mockedCheck).not.toHaveBeenCalled();
+    expect(alertSpy).not.toHaveBeenCalled();
+    alertSpy.mockRestore();
   });
 });
 

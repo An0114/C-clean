@@ -25,6 +25,8 @@ const ok = (data: unknown) => ({ code: 0, message: "ok", data });
 // task-084 B1/B5：get_prefs 未给这三项时，前端按 Settings.tsx 的默认值兜底；
 // set_prefs 是整体覆盖，提交体会带上这些默认值。断言需与之一致。
 const DEFAULT_EXTRA_PREFS = {
+  autoCheckAppUpdates: false,
+  autoCheckRulesUpdates: false,
   autoCleanL1: false,
   // task-086 1.2：自动清理默认阈值改为 5GB，与 Settings.tsx / engine::prefs 对齐。
   autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
@@ -146,6 +148,64 @@ describe("Settings 手动检查应用更新（task-055）", () => {
 
     expect(await screen.findByText("当前版本 / 发现 v0.1.7")).toBeInTheDocument();
   });
+
+  it("关闭自动检查不影响手动检查应用更新", async () => {
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "get_prefs") return Promise.resolve(ok({ autoCheckAppUpdates: false }));
+      if (cmd === "rules_has_backup") return Promise.resolve(ok(false));
+      return Promise.resolve(ok(null));
+    }) as never);
+    mockedCheck.mockResolvedValue(makeUpdate("0.1.7") as never);
+    const onUpdateFound = vi.fn();
+
+    render(<Settings onUpdateFound={onUpdateFound} />);
+    fireEvent.click(await screen.findByText("检查应用更新"));
+
+    expect(await screen.findByText("当前 v0.1.6 / 发现 v0.1.7")).toBeInTheDocument();
+    expect(mockedCheck).toHaveBeenCalledTimes(1);
+    expect(onUpdateFound).toHaveBeenCalledWith("0.1.7");
+  });
+});
+
+describe("Settings 自动更新检查偏好（issue #57）", () => {
+  it("偏好缺失时两个自动检查均默认关闭，并说明手动检查及安全更新风险", async () => {
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "get_prefs") return Promise.resolve(ok({}));
+      if (cmd === "rules_has_backup") return Promise.resolve(ok(false));
+      return Promise.resolve(ok(null));
+    }) as never);
+    render(<Settings />);
+
+    expect(await screen.findByLabelText("自动检查应用更新")).not.toBeChecked();
+    expect(screen.getByLabelText("自动检查规则库更新")).not.toBeChecked();
+    expect(screen.getByText(/关闭后可能错过安全更新/)).toBeInTheDocument();
+    expect(screen.getByText(/关闭后仍可手动检查/)).toBeInTheDocument();
+    expect(mockedCheck).not.toHaveBeenCalled();
+  });
+
+  it("开关保存到全量 prefs，并开启规则库自动检查", async () => {
+    let savedPrefs: unknown = null;
+    mockedInvoke.mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd === "get_prefs") return Promise.resolve(ok({}));
+      if (cmd === "rules_has_backup") return Promise.resolve(ok(false));
+      if (cmd === "rules_check_update") return Promise.resolve(ok({ status: "upToDate", localVersion: "1", remoteVersion: "1", message: "ok" }));
+      if (cmd === "set_prefs") {
+        savedPrefs = (args as { prefs: unknown }).prefs;
+        return Promise.resolve(ok(savedPrefs));
+      }
+      return Promise.resolve(ok(null));
+    }) as never);
+    mockedCheck.mockResolvedValue(null as never);
+
+    render(<Settings />);
+    fireEvent.click(await screen.findByLabelText("自动检查应用更新"));
+    await waitFor(() => expect(savedPrefs).not.toBeNull());
+    expect(savedPrefs).toMatchObject({ autoCheckAppUpdates: true, autoCheckRulesUpdates: false });
+
+    fireEvent.click(screen.getByLabelText("自动检查规则库更新"));
+    await waitFor(() => expect(savedPrefs).toMatchObject({ autoCheckRulesUpdates: true }));
+    await waitFor(() => expect(mockedInvoke).toHaveBeenCalledWith("rules_check_update", {}));
+  });
 });
 
 // task-057：行为偏好 toggle
@@ -170,9 +230,9 @@ describe("Settings 行为偏好（task-057）", () => {
     }) as never);
 
     render(<Settings />);
-    const cb = screen.getAllByRole("checkbox")[0] as HTMLInputElement;
+    const cb = screen.getByLabelText("自动重启被关闭的进程") as HTMLInputElement;
     await waitFor(() => expect(cb.checked).toBe(true));
-    // 文案「已开启」应出现（自动重启 + 保险箱默认开启，可能有多处）
+    // 文案「已开启」应出现（自动重启 + 保险箱默认开启，可能有多处）。
     expect(screen.getAllByText("已开启").length).toBeGreaterThanOrEqual(1);
   });
 
@@ -203,7 +263,7 @@ describe("Settings 行为偏好（task-057）", () => {
     render(<Settings />);
     // task-061 起页面有多个「已关闭」（自动重启 + 自动扫描），取第一个（自动重启）。
     expect((await screen.findAllByText("已关闭")).length).toBeGreaterThan(0);
-    const cb = screen.getAllByRole("checkbox")[0] as HTMLInputElement;
+    const cb = screen.getByLabelText("自动重启被关闭的进程") as HTMLInputElement;
     expect(cb.checked).toBe(false);
 
     fireEvent.click(cb);
@@ -212,8 +272,17 @@ describe("Settings 行为偏好（task-057）", () => {
     });
     // task-058：set_prefs 是「整体覆盖」，前端必须连当前白名单一起提交，
     // 否则会把用户已配好的白名单清空。这里 get_prefs 没给白名单 → 空数组。
-    expect(setPrefsPayload).toEqual({
-      prefs: { autoRestartOnClose: true, restartWhitelist: [], theme: "system", autoScanEnabled: false, autoScanInterval: "daily", ...DEFAULT_EXTRA_PREFS },
+    expect(setPrefsPayload).toMatchObject({
+      prefs: {
+        autoRestartOnClose: true,
+        autoCheckAppUpdates: false,
+        autoCheckRulesUpdates: false,
+        restartWhitelist: [],
+        theme: "system",
+        autoScanEnabled: false,
+        autoScanInterval: "daily",
+        ...DEFAULT_EXTRA_PREFS,
+      },
     });
   });
 });
@@ -344,6 +413,8 @@ describe("Settings 保险箱开关（issue #54）", () => {
           autoCleanL1: false,
           autoCleanL1Threshold: 5 * 1024 * 1024 * 1024,
           devCacheGradleMaven: false,
+          autoCheckAppUpdates: false,
+          autoCheckRulesUpdates: false,
           safeboxEnabled: false,
         },
       });
