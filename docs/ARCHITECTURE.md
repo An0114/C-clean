@@ -11,7 +11,7 @@
 
 任务模板默认的"WSL/Docker/Nginx 反向代理/PostgreSQL"是 Web 服务端范式，但本项目经 `PRD §3.2`、`TRD §1.2/§3.3`、`决策 #6` 已固化为：
 
-> **Windows 原生桌面应用（Tauri 2），全本地处理，无自建服务端、无账号体系、无 HTTP 后端；唯一出站网络为规则库 JSON（GitHub Raw，可关闭）。**
+> **Windows 原生桌面应用（Tauri 2），全本地处理，无自建服务端、无账号体系、无 HTTP 后端；运行时出站网络仅用于应用更新检查（GitHub Releases）和规则库更新（GitHub Raw），两类自动检查均默认关闭且可分别关闭。**
 
 因此本文档对模板的适配原则为：
 
@@ -197,11 +197,16 @@ flowchart TD
     Report --> Hist[历史与趋势查询]
 ```
 
-### 3.3 规则库更新数据流（唯一出站网络）
+### 3.3 更新数据流（运行时仅有的出站网络）
+
+应用更新检查由 `prefs.auto_check_app_updates` 控制，默认关闭。启用后启动时以非阻塞方式访问 GitHub Releases `latest.json`；失败或离线时静默沿用当前版本，不显示错误弹窗。设置页「检查应用更新」始终可手动触发。
+Tauri updater 插件保持 `active: true`，以便手动检查、下载和安装可用；启动自动检查由 prefs 控制，不通过禁用插件实现。
+
+规则库自动检查由 `prefs.auto_check_rules_updates` 控制，默认关闭。启用后进入设置页时检查 GitHub Raw；关闭自动检查不影响该页手动「检查更新」按钮。两个自动检查都关闭时，启动和进入设置页都不自动发请求；用户手动检查仍会联系对应更新端点。
 
 ```mermaid
 flowchart LR
-    T[应用启动 / 用户点击检查更新] --> Cfg{rules.auto_update 开启?}
+    T[设置页自动检查 / 用户点击检查更新] --> Cfg{prefs.auto_check_rules_updates 开启?}
     Cfg -->|否| Off[不发任何请求]
     Cfg -->|是| Req[HTTPS GET<br/>raw.githubusercontent.com/.../rules/]
     Req --> Calc[本地计算 cache_rules.json SHA-256]
@@ -356,7 +361,8 @@ flowchart TB
     EXE --> WV
     EXE -.按需.-> ELEV
     EXE -->|M1 子进程| PS51
-    EXE -.唯一出站 HTTPS.-> GH[GitHub Raw<br/>rules/*.json]
+    EXE -.按需 HTTPS.-> GH[GitHub Raw<br/>rules/*.json]
+    EXE -.按需 HTTPS.-> REL[GitHub Releases<br/>latest.json]
 ```
 
 - **安装形态**：NSIS per-user 安装 + 便携版 zip；产物同时出 x64 / ARM64 两套。
@@ -424,7 +430,8 @@ services:
 
 | 方向 | 端点 | 用途 | 可否关闭 |
 |------|------|------|----------|
-| 出站（用户运行时） | `https://raw.githubusercontent.com` | 规则库 JSON + 版本检查 | 可，设置中完全关闭后零出站 |
+| 出站（用户运行时） | `https://raw.githubusercontent.com` | 规则库 JSON 更新与版本检查 | 自动检查默认关闭，可单独关闭；手动检查仍可触发 |
+| 出站（用户运行时） | GitHub Releases (`latest.json`) | 应用更新检查 | 自动检查默认关闭，可单独关闭；手动检查仍可触发 |
 | 出站（研发联调） | `http://localhost:8080`（rules-mirror） | 本地规则镜像 | 仅开发环境 |
 | 入站 | **无** | 不监听任何 TCP 端口 | —— |
 | 进程间 | 命名管道（主进程 ↔ 提权 exe） | 特权动作，一次性 token，5 分钟有效 | —— |
@@ -446,7 +453,7 @@ services:
 | **A07 身份识别失效** | 无账号体系，但本地多用户场景下越读他 profile | 无登录面；扫描其他用户 Profile 需管理员且结果标记"其他用户"；多盘默认只读报告，不提供直接清理 |
 | **A08 软件与数据完整性失效** | **规则库供应链**（GitHub Raw 被篡改/劫持下发恶意 JSON）；二进制完整性 | 规则仅 JSON、**永不包含/执行远端代码**；拉取后 SHA-256 不符即拒绝并保留旧版；规则 PR 合并前过"误删风险评审"；不买 EV 证书（决策 #5）为已知残余风险，以杀软白名单 + 开源可审计缓解 |
 | **A09 日志与监控不足** | 误删后无法追溯 | 一切写动作先写 `audit_log`（含 actor/action/target/result/denial_reason）；本地滚动日志保留 7 天；`dry_run_snapshot` 留存用户确认清单快照 |
-| **A10 服务端请求伪造(SSRF)** | 应用被诱导向任意地址发请求 | 出站域名白名单**仅** `raw.githubusercontent.com`，不可被配置/规则改为任意 URL；规则更新可整体关闭；CLI/便携版同约束 |
+| **A10 服务端请求伪造(SSRF)** | 应用被诱导向任意地址发请求 | 出站端点固定为 GitHub Raw 规则文件和 GitHub Releases updater endpoint，不可由用户配置/规则改为任意 URL；自动检查分别可关闭；CLI 不含 Tauri updater |
 
 **残余风险显式登记**：未购买 EV 代码签名 → SmartScreen 首启警告（决策 #5 接受）；规则库不加代码签名、仅 SHA-256（决策 #4）→ 依赖 GitHub HTTPS + 内容校验，若账号被攻破需靠"永不执行远端代码"兜底。
 
@@ -458,7 +465,7 @@ services:
 |---|------|------|----------|----------------|
 | R1 | 杀软误报，安装失败或清理被拦截 | 高 | 删除系统缓存/操作注册表触发启发式 | 发布前必走 Defender/火绒/卡巴斯基白名单提交；提权动作最小化、可解释；提供"为何放行"说明页；卸载保留保险箱 |
 | R2 | 误删用户文件，口碑崩塌 | 高 | 规则误判/UI 被篡改 | L3 白名单代码级拦截（唯一删除入口）；保险箱默认开启 7 天可恢复；清理前自动还原点；DryRun 必经；审计全量留痕 |
-| R3 | 规则库供应链被篡改 | 高 | GitHub Raw/仓库被劫持 | 仅拉 JSON 永不执行；SHA-256 校验不符即拒；内置红线与规则红线取并集、规则更新不得移除内置红线；可整体关闭联网 |
+| R3 | 更新端点或规则库供应链被篡改 | 高 | GitHub Raw/Release 被劫持 | 应用更新由 Tauri updater 签名校验；规则仅拉 JSON 永不执行且 SHA-256 校验不符即拒；内置红线与规则红线取并集；两类自动检查分别可关闭 |
 | R4 | 提权管道成为提权攻击面 | 高 | 主进程被注入后构造恶意管道消息 | 动作枚举白名单 + 路径二次校验 + 一次性 token 5 分钟 + 执行即退；不接受任意命令串；关键进程不提供关闭 |
 | R5 | M1 PowerShell 兼容层性能/安全债 | 中 | ps1 启动慢、脚本异常 | 脚本只输出 NDJSON、禁联网禁交互；M2+ 按模块逐步 Rust 重写；脚本保留作开源审计对照物 |
 | R6 | 扫描性能不达标（AppData 递归慢） | 中 | C 盘已用 100GB 全量扫描 | jwalk 并行 + BFS + `symlink_metadata` 跳过软链接防环路；工作线程池不卡 UI；进度 ≤10 次/秒节流；大目录流式写 SQLite + 前端虚拟滚动；目标 ≤180s |

@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **可分别关闭应用与规则库自动更新检查**（#57）：两个检查开关默认关闭并通过 prefs 持久化；手动检查仍可用。
+
 ### 修复
 
 - **L3 个人目录红线绕过**（#52）：白名单识别 `OneDrive` / `OneDrive - <组织>` 等 Known Folder 重定向个人目录（含中文别名、8.3 短名、junction 真实路径），并基于 `SHGetKnownFolderPath` 解析当前用户实际个人目录；`AppData\Local\Temp` 等合法缓存不受影响。

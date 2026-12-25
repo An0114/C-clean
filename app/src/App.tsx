@@ -181,8 +181,8 @@ export default function App() {
       return false;
     }
   });
-  // task-036：启动时自动 check 一次应用更新（不弹窗、不阻塞）。
-  // 无更新 / 网络失败都静默；有更新才在顶部 banner 提示。
+  // issue #57：启动时自动检查由 prefs 显式控制，默认关闭；错误保持静默。
+  // 无更新 / 网络失败都不打扰用户；有更新才在顶部 banner 提示。
   const [update, setUpdate] = useState<Update | null>(null);
   // task-062：托盘「立即扫描」的触发信号（递增即触发，Dashboard 内部监听变化）。
   const [scanSignal, setScanSignal] = useState(0);
@@ -309,6 +309,9 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
+        const prefs = await api<{ autoCheckAppUpdates?: boolean }>("get_prefs", {});
+        // fail-safe：旧后端 / 读取失败 / 缺字段时均不发应用更新请求。
+        if (prefs?.autoCheckAppUpdates !== true) return;
         const u = await check();
         if (!u) return;
         setUpdate(u);

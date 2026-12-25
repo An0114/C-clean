@@ -3,7 +3,7 @@
 //! 复用 v1 已有的 `settings(key,value,updated_at)` 表，不加新列、不加迁移。
 //! 键名统一带 `prefs.` 前缀，避免与未来其它设置混用。
 //!
-//! 目前存两项：
+//! 目前存多项用户偏好：
 //! - `prefs.auto_restart_on_close`（`"1"` / `"0"`）：是否在 RmShutdown 之后
 //!   对 bRestartable 进程调 RmRestart。**默认 false**（新用户首次读不到行时
 //!   返回 false），符合产品约束「默认关闭」。
@@ -37,6 +37,36 @@ const KEY_LAST_AUTO_SCAN_AT: &str = "prefs.last_auto_scan_at";
 /// issue #54：是否启用保险箱。**默认 true**——保险箱是误删后的恢复退路，
 /// 缺行 / 脏数据一律按开启处理，绝不因配置损坏静默关闭。
 const KEY_SAFEBOX_ENABLED: &str = "prefs.safebox_enabled";
+/// issue #57：启动时是否自动检查 GitHub Releases 应用更新。默认关闭，避免未明确同意时外联。
+const KEY_AUTO_CHECK_APP_UPDATES: &str = "prefs.auto_check_app_updates";
+/// issue #57：进入设置时是否自动检查规则库更新。默认关闭；手动检查不受影响。
+const KEY_AUTO_CHECK_RULES_UPDATES: &str = "prefs.auto_check_rules_updates";
+
+/// 读应用更新自动检查开关。缺行 / 非法值 → false（fail-safe，不发外联请求）。
+pub fn get_auto_check_app_updates(conn: &Connection) -> bool {
+    read_setting(conn, KEY_AUTO_CHECK_APP_UPDATES)
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+pub fn set_auto_check_app_updates(conn: &Connection, on: bool) -> Result<(), String> {
+    write_setting(conn, KEY_AUTO_CHECK_APP_UPDATES, if on { "1" } else { "0" })
+}
+
+/// 读规则库自动检查开关。缺行 / 非法值 → false（fail-safe，不发外联请求）。
+pub fn get_auto_check_rules_updates(conn: &Connection) -> bool {
+    read_setting(conn, KEY_AUTO_CHECK_RULES_UPDATES)
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+pub fn set_auto_check_rules_updates(conn: &Connection, on: bool) -> Result<(), String> {
+    write_setting(
+        conn,
+        KEY_AUTO_CHECK_RULES_UPDATES,
+        if on { "1" } else { "0" },
+    )
+}
 
 // ===================== task-061：自动扫描 =====================
 //
@@ -300,6 +330,12 @@ pub fn set_auto_restart(conn: &Connection, on: bool) -> Result<(), String> {
 #[serde(rename_all = "camelCase")]
 pub struct Prefs {
     pub auto_restart_on_close: bool,
+    /// issue #57：启动时自动检查应用更新。默认关闭。
+    #[serde(default)]
+    pub auto_check_app_updates: bool,
+    /// issue #57：设置页自动检查规则库更新。默认关闭。
+    #[serde(default)]
+    pub auto_check_rules_updates: bool,
     /// 重启白名单（进程映像名，支持 `*` 通配）。空 = 不限制。
     ///
     /// `serde(default)`：旧前端不传该字段时按空数组处理，避免整个 `set_prefs`
@@ -354,6 +390,8 @@ impl Prefs {
     pub fn load(conn: &Connection) -> Self {
         Self {
             auto_restart_on_close: get_auto_restart(conn),
+            auto_check_app_updates: get_auto_check_app_updates(conn),
+            auto_check_rules_updates: get_auto_check_rules_updates(conn),
             restart_whitelist: get_restart_whitelist(conn),
             theme: get_theme(conn),
             auto_scan_enabled: get_auto_scan_enabled(conn),
@@ -515,6 +553,47 @@ mod tests {
     fn default_is_false_when_row_missing() {
         let (_dir, conn) = open_temp();
         assert!(!get_auto_restart(&conn), "缺行必须返回 false");
+    }
+
+    #[test]
+    fn automatic_update_checks_default_off_and_persist() {
+        let (_dir, conn) = open_temp();
+        let defaults = Prefs::load(&conn);
+        assert!(defaults.safebox_enabled, "issue #54 默认开启行为必须保持");
+        assert!(!defaults.auto_check_app_updates);
+        assert!(!defaults.auto_check_rules_updates);
+
+        set_auto_check_app_updates(&conn, true).unwrap();
+        set_auto_check_rules_updates(&conn, true).unwrap();
+        let enabled = Prefs::load(&conn);
+        assert!(enabled.auto_check_app_updates);
+        assert!(enabled.auto_check_rules_updates);
+
+        set_auto_check_app_updates(&conn, false).unwrap();
+        set_auto_check_rules_updates(&conn, false).unwrap();
+        let disabled = Prefs::load(&conn);
+        assert!(!disabled.auto_check_app_updates);
+        assert!(!disabled.auto_check_rules_updates);
+    }
+
+    #[test]
+    fn automatic_update_checks_reject_invalid_values_by_defaulting_off() {
+        let (_dir, conn) = open_temp();
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, 'yes', 1), (?2, 'on', 1)",
+            rusqlite::params![KEY_AUTO_CHECK_APP_UPDATES, KEY_AUTO_CHECK_RULES_UPDATES],
+        )
+        .unwrap();
+        let prefs = Prefs::load(&conn);
+        assert!(!prefs.auto_check_app_updates);
+        assert!(!prefs.auto_check_rules_updates);
+    }
+
+    #[test]
+    fn old_prefs_json_defaults_automatic_update_checks_off() {
+        let prefs: Prefs = serde_json::from_str("{\"autoRestartOnClose\":false}").unwrap();
+        assert!(!prefs.auto_check_app_updates);
+        assert!(!prefs.auto_check_rules_updates);
     }
 
     #[test]
