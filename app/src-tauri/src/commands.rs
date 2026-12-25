@@ -19,7 +19,10 @@ use engine::audit_log::{
 use engine::execute::list_pending::{list_pending_page_by_drive, PendingPage, DEFAULT_PAGE_SIZE};
 use engine::ipc::commands::dry_run::{handle_dry_run, DryRunReq, DryRunResp};
 use engine::ipc::envelope::Envelope;
-use engine::ipc::error_codes::{INTERNAL, RULE_CHECKSUM_MISMATCH, RULE_NETWORK_ERROR};
+use engine::ipc::error_codes::{
+    ELEVATION_DENIED, INTERNAL, REG_BACKUP_FAILED, RULE_CHECKSUM_MISMATCH, RULE_NETWORK_ERROR,
+    WHITELIST_DENIED,
+};
 use engine::rules::external_deny_list;
 use engine::rules::loader::load as load_rules;
 use engine::rules::meta_store::{get_active_rules_meta, upsert_active_rules_meta};
@@ -27,6 +30,11 @@ use engine::rules::remote::fetch_remote_meta;
 use engine::rules::{
     apply_update, fetch_remote_rules_bytes, has_backup, rollback, ApplyError, ApplyResult,
     CheckUpdateResult, RollbackResult, REMOTE_RULES_META_URL,
+};
+use engine::scan::registry_health::{
+    assess_run_target, insert_registry_backup, run_value_exists, target_display_path,
+    update_registry_backup_result, write_run_backup, RegistryBackupEntry, RegistryBackupExport,
+    RegistryDeleteFailure, RegistryDeleteResult, RunTarget, RunTargetAssessment, RunTargetReady,
 };
 use engine::scan::ScanOrchestrator;
 
@@ -1897,43 +1905,502 @@ pub async fn registry_health_scan(
 ///
 /// # fail-closed
 ///
-/// 备份写不出来就不删。备份落在 `<data_root>\registry_backups\`，
-/// 双击 `.reg` 即可还原。
+/// 备份写不出来、或 `registry_backup` 记录写不进去，就不删。备份落在
+/// `<data_root>\registry_backups\`，双击 `.reg` 即可还原。
 ///
 /// # 后端独立复核
 ///
-/// 删除前重新读值、重新判 L3，**不信前端传的 `riskLevel`**。
+/// 删除前重新读值、重新判 L3，**不信前端传的 `riskLevel`**。HKLM 64/32 位
+/// Run 值必须经提权 exe 白名单命令删除；HKCU 留在当前进程。每一条结果都会
+/// 写入 `registry_backup` 与 `audit_log`。
 #[tauri::command]
 pub async fn registry_health_delete(
-    targets: Vec<engine::scan::registry_health::RunTarget>,
+    targets: Vec<RunTarget>,
     paths_ctx: tauri::State<'_, AppPaths>,
-) -> Result<Envelope<engine::scan::registry_health::RegistryDeleteResult>, String> {
+) -> Result<Envelope<RegistryDeleteResult>, String> {
+    if targets.is_empty() {
+        return Ok(Envelope::ok(RegistryDeleteResult::default()));
+    }
     let backup_dir = paths_ctx.data_root.join("registry_backups");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-
-    let env = engine::ipc::commands::registry_health::handle_registry_health_delete(
-        &backup_dir,
-        &targets,
-        now,
-    );
-    if let Some(r) = &env.data {
-        eprintln!(
-            "[registry_health_delete] deleted={} failed={} backups={}",
-            r.deleted.len(),
-            r.failed.len(),
-            r.backups.len()
-        );
-        for b in &r.backups {
-            eprintln!("[registry_health_delete] 备份 → {b}");
+    let now = now_unix_secs() as i64;
+    let conn = match engine::db::conn::open(&paths_ctx.data_root) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[registry_health_delete] open db: {e}");
+            return Ok(Envelope::err(INTERNAL));
         }
-        for f in &r.failed {
-            eprintln!("[registry_health_delete] 失败 {}: {}", f.name, f.reason);
+    };
+    let elevation_exe = locate_elevation_exe(&paths_ctx);
+    let mut result = RegistryDeleteResult::default();
+    let mut l3_denied = 0usize;
+    let mut elevation_cancelled = 0usize;
+    let mut backup_failed = 0usize;
+
+    for target in &targets {
+        let display = target_display_path(target);
+        let assessment = assess_run_target(target);
+        let ready = match assessment {
+            RunTargetAssessment::Missing => {
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_delete",
+                    &display,
+                    &serde_json::json!({ "status": "already_absent" }),
+                    "success",
+                    None,
+                );
+                continue;
+            }
+            RunTargetAssessment::Invalid { reason } => {
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_delete",
+                    &display,
+                    &serde_json::json!({ "reason": reason }),
+                    "fail",
+                    None,
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: target.value_name.clone(),
+                    reason,
+                });
+                continue;
+            }
+            RunTargetAssessment::DeniedL3 { reason } => {
+                l3_denied += 1;
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_delete",
+                    &display,
+                    &serde_json::json!({ "reason": reason }),
+                    "denied",
+                    Some(reason.as_str()),
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: target.value_name.clone(),
+                    reason,
+                });
+                continue;
+            }
+            RunTargetAssessment::Ready(r) => r,
+        };
+
+        let backup_path = match write_run_backup(&backup_dir, &ready, now) {
+            Ok(p) => p,
+            Err(e) => {
+                backup_failed += 1;
+                let reason = format!("备份失败，已中止删除：{e}");
+                let detail = serde_json::json!({ "reason": reason });
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_backup",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_delete",
+                    &display,
+                    &serde_json::json!({ "stage": "backup", "reason": reason }),
+                    "fail",
+                    None,
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: ready.value_name,
+                    reason,
+                });
+                continue;
+            }
+        };
+        let backup_path_str = backup_path.to_string_lossy().to_string();
+
+        let backup_id = match insert_registry_backup(
+            &conn,
+            &ready.reg_path,
+            &ready.value_name,
+            &ready.value_data,
+            &backup_path_str,
+            now,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = std::fs::remove_file(&backup_path);
+                backup_failed += 1;
+                let reason = format!("备份记录写入失败，已中止删除：{e}");
+                let detail = serde_json::json!({
+                    "backupPath": backup_path_str,
+                    "reason": reason,
+                });
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_backup",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                registry_audit(
+                    &conn,
+                    now,
+                    "user",
+                    "registry_delete",
+                    &display,
+                    &serde_json::json!({ "stage": "backup_record", "reason": reason }),
+                    "fail",
+                    None,
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: ready.value_name,
+                    reason,
+                });
+                continue;
+            }
+        };
+        result.backups.push(backup_path_str.clone());
+        registry_audit(
+            &conn,
+            now,
+            "user",
+            "registry_backup",
+            &display,
+            &serde_json::json!({
+                "backupId": backup_id,
+                "backupPath": backup_path_str,
+                "regPath": ready.reg_path,
+                "valueName": ready.value_name,
+            }),
+            "success",
+            None,
+        );
+
+        let outcome = perform_run_delete(&ready, elevation_exe.as_deref());
+        let db_result = match &outcome {
+            RegistryDeleteOutcome::Deleted => "success",
+            RegistryDeleteOutcome::ElevationCancelled(_) => "elevation_cancelled",
+            RegistryDeleteOutcome::ElevationFailed(_) => "elevation_failed",
+            RegistryDeleteOutcome::LocalFailed(_) => "failed",
+        };
+        if let Err(e) = update_registry_backup_result(&conn, backup_id, db_result) {
+            eprintln!("[registry_health_delete] update registry_backup id={backup_id}: {e}");
+        }
+        let audit_actor = if ready.needs_elevation {
+            "elevated"
+        } else {
+            "user"
+        };
+        let base_detail = serde_json::json!({
+            "backupId": backup_id,
+            "backupPath": backup_path_str,
+            "regPath": ready.reg_path,
+            "valueName": ready.value_name,
+            "elevated": ready.needs_elevation,
+        });
+        match outcome {
+            RegistryDeleteOutcome::Deleted => {
+                registry_audit(
+                    &conn,
+                    now,
+                    audit_actor,
+                    "registry_delete",
+                    &display,
+                    &base_detail,
+                    "success",
+                    None,
+                );
+                result.deleted.push(ready.value_name);
+            }
+            RegistryDeleteOutcome::ElevationCancelled(reason) => {
+                elevation_cancelled += 1;
+                let detail = with_reason(&base_detail, "elevation", &reason);
+                registry_audit(
+                    &conn,
+                    now,
+                    "elevated",
+                    "registry_elevation",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                registry_audit(
+                    &conn,
+                    now,
+                    audit_actor,
+                    "registry_delete",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: ready.value_name,
+                    reason,
+                });
+            }
+            RegistryDeleteOutcome::ElevationFailed(reason) => {
+                let detail = with_reason(&base_detail, "elevation", &reason);
+                registry_audit(
+                    &conn,
+                    now,
+                    "elevated",
+                    "registry_elevation",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                registry_audit(
+                    &conn,
+                    now,
+                    audit_actor,
+                    "registry_delete",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: ready.value_name,
+                    reason,
+                });
+            }
+            RegistryDeleteOutcome::LocalFailed(reason) => {
+                let detail = with_reason(&base_detail, "delete", &reason);
+                registry_audit(
+                    &conn,
+                    now,
+                    audit_actor,
+                    "registry_delete",
+                    &display,
+                    &detail,
+                    "fail",
+                    None,
+                );
+                result.failed.push(RegistryDeleteFailure {
+                    name: ready.value_name,
+                    reason,
+                });
+            }
         }
     }
-    Ok(env)
+
+    eprintln!(
+        "[registry_health_delete] deleted={} failed={} backups={}",
+        result.deleted.len(),
+        result.failed.len(),
+        result.backups.len()
+    );
+    for b in &result.backups {
+        eprintln!("[registry_health_delete] 备份 → {b}");
+    }
+    for f in &result.failed {
+        eprintln!("[registry_health_delete] 失败 {}: {}", f.name, f.reason);
+    }
+
+    if result.deleted.is_empty() && !result.failed.is_empty() {
+        if l3_denied == result.failed.len() {
+            return Ok(Envelope::err(WHITELIST_DENIED));
+        }
+        if elevation_cancelled == result.failed.len() {
+            return Ok(Envelope::err(ELEVATION_DENIED));
+        }
+        if backup_failed == result.failed.len() {
+            return Ok(Envelope::err(REG_BACKUP_FAILED));
+        }
+    }
+    Ok(Envelope::ok(result))
+}
+
+/// Result of one Run value deletion attempt.
+enum RegistryDeleteOutcome {
+    Deleted,
+    ElevationCancelled(String),
+    ElevationFailed(String),
+    LocalFailed(String),
+}
+
+fn perform_run_delete(
+    ready: &RunTargetReady,
+    elevation_exe: Option<&Path>,
+) -> RegistryDeleteOutcome {
+    let outcome = if ready.needs_elevation {
+        let Some(exe) = elevation_exe else {
+            return RegistryDeleteOutcome::ElevationFailed(
+                "提权程序未找到，无法删除 HKLM 启动项".to_string(),
+            );
+        };
+        let Some(view) = ready.elevation_view else {
+            return RegistryDeleteOutcome::ElevationFailed(
+                "HKLM Run 视图缺失，拒绝删除".to_string(),
+            );
+        };
+        match engine::elevation::delete_run_value(exe, view, &ready.value_name) {
+            Err(e) if e.contains("取消") => RegistryDeleteOutcome::ElevationCancelled(e),
+            Err(e) => RegistryDeleteOutcome::ElevationFailed(e),
+            Ok(r) if !r.ok => RegistryDeleteOutcome::ElevationFailed(if r.message.is_empty() {
+                "提权删除失败".to_string()
+            } else {
+                r.message
+            }),
+            Ok(_) => RegistryDeleteOutcome::Deleted,
+        }
+    } else {
+        match engine::scan::winreg::delete_value(ready.root, &ready.subkey, &ready.value_name) {
+            Ok(()) => RegistryDeleteOutcome::Deleted,
+            Err(e) => RegistryDeleteOutcome::LocalFailed(e),
+        }
+    };
+
+    if matches!(outcome, RegistryDeleteOutcome::Deleted)
+        && run_value_exists(ready.root, &ready.subkey, &ready.value_name)
+    {
+        return if ready.needs_elevation {
+            RegistryDeleteOutcome::ElevationFailed(
+                "提权删除后复查仍发现该值，可能权限不足".to_string(),
+            )
+        } else {
+            RegistryDeleteOutcome::LocalFailed("删除后复查仍发现该值，可能权限不足".to_string())
+        };
+    }
+    outcome
+}
+
+fn with_reason(base: &serde_json::Value, stage: &str, reason: &str) -> serde_json::Value {
+    let mut detail = base.clone();
+    detail["stage"] = serde_json::json!(stage);
+    detail["reason"] = serde_json::json!(reason);
+    detail
+}
+
+#[allow(clippy::too_many_arguments)]
+fn registry_audit(
+    conn: &engine::rusqlite::Connection,
+    ts: i64,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: &serde_json::Value,
+    result: &str,
+    denial_reason: Option<&str>,
+) {
+    if let Err(e) = conn.execute(
+        "INSERT INTO audit_log (ts, actor, action, target, detail, result, denial_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        engine::rusqlite::params![
+            ts,
+            actor,
+            action,
+            target,
+            detail.to_string(),
+            result,
+            denial_reason
+        ],
+    ) {
+        eprintln!("[registry_health_delete] audit {action} {result} failed: {e}");
+    }
+}
+
+/// `registry_backup_list`：History 注册表备份页（只读，附缺失文件标记与预览）。
+#[tauri::command]
+pub async fn registry_backup_list(
+    limit: Option<i64>,
+    paths_ctx: tauri::State<'_, AppPaths>,
+) -> Result<Envelope<Vec<RegistryBackupEntry>>, String> {
+    let conn = match engine::db::conn::open(&paths_ctx.data_root) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[registry_backup_list] open db: {e}");
+            return Ok(Envelope::err(INTERNAL));
+        }
+    };
+    match engine::scan::registry_health::list_registry_backups(&conn, limit.unwrap_or(200)) {
+        Ok(rows) => Ok(Envelope::ok(rows)),
+        Err(e) => {
+            eprintln!("[registry_backup_list] list: {e}");
+            Ok(Envelope::err(INTERNAL))
+        }
+    }
+}
+
+/// `registry_backup_export`：把历史 `.reg` 备份复制到 `<data_root>\registry_exports\`。
+#[tauri::command]
+pub async fn registry_backup_export(
+    id: i64,
+    paths_ctx: tauri::State<'_, AppPaths>,
+) -> Result<Envelope<RegistryBackupExport>, String> {
+    let conn = match engine::db::conn::open(&paths_ctx.data_root) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[registry_backup_export] open db: {e}");
+            return Ok(Envelope::err(INTERNAL));
+        }
+    };
+    let entry = match engine::scan::registry_health::get_registry_backup(&conn, id) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return Ok(Envelope::ok(RegistryBackupExport {
+                exported: false,
+                path: None,
+                message: "备份记录不存在".to_string(),
+            }));
+        }
+        Err(e) => {
+            eprintln!("[registry_backup_export] get id={id}: {e}");
+            return Ok(Envelope::err(INTERNAL));
+        }
+    };
+    let dir = paths_ctx.data_root.join("registry_exports");
+    let now = now_unix_secs() as i64;
+    match engine::scan::registry_health::export_registry_backup(&entry, &dir) {
+        Ok(r) => {
+            let detail = serde_json::json!({
+                "backupId": id,
+                "exported": r.exported,
+                "path": r.path,
+                "message": r.message,
+            });
+            registry_audit(
+                &conn,
+                now,
+                "user",
+                "registry_backup_export",
+                &entry.export_file_path,
+                &detail,
+                if r.exported { "success" } else { "fail" },
+                None,
+            );
+            Ok(Envelope::ok(r))
+        }
+        Err(e) => {
+            eprintln!("[registry_backup_export] id={id}: {e}");
+            let detail = serde_json::json!({ "backupId": id, "reason": e });
+            registry_audit(
+                &conn,
+                now,
+                "user",
+                "registry_backup_export",
+                &entry.export_file_path,
+                &detail,
+                "fail",
+                None,
+            );
+            Ok(Envelope::err(INTERNAL))
+        }
+    }
 }
 
 // ===================== task-072：清理方案模板（P1-7） =====================
@@ -2452,5 +2919,129 @@ mod dry_run_gate_tests {
 
         let without_token = dry_run_response_json(&resp, None);
         assert!(without_token.get("dryRunToken").is_none());
+    }
+}
+
+/// issue #56：HKLM Run 删除的按需提权边界与审计辅助函数。
+#[cfg(test)]
+mod registry_elevation_tests {
+    use super::*;
+    use engine::scan::registry_health::{RunTargetReady, ELEVATED_VIEW_64};
+    use engine::scan::winreg::RegRoot;
+
+    type AuditRow = (String, String, Option<String>, String, Option<String>);
+
+    fn hklm_ready() -> RunTargetReady {
+        RunTargetReady {
+            root: RegRoot::LocalMachine,
+            subkey: engine::scan::registry_health::RUN_SUBKEY_HKLM_64.to_string(),
+            value_name: "MyApp".to_string(),
+            value_data: r"C:\App\app.exe".to_string(),
+            reg_path: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            needs_elevation: true,
+            elevation_view: Some(ELEVATED_VIEW_64),
+            backup_content: String::new(),
+        }
+    }
+
+    #[test]
+    fn hklm_delete_without_elevation_exe_fails_closed() {
+        let ready = hklm_ready();
+        match perform_run_delete(&ready, None) {
+            RegistryDeleteOutcome::ElevationFailed(msg) => {
+                assert!(msg.contains("提权程序未找到"), "实际: {msg}");
+            }
+            _ => panic!("缺提权 exe 时必须报 ElevationFailed，不能假装成功"),
+        }
+    }
+
+    #[test]
+    fn hklm_delete_with_missing_view_fails_before_launching_uac() {
+        let mut ready = hklm_ready();
+        ready.elevation_view = None;
+        match perform_run_delete(&ready, Some(Path::new("Z:/nope/cclean-elevation.exe"))) {
+            RegistryDeleteOutcome::ElevationFailed(msg) => {
+                assert!(msg.contains("视图缺失"), "实际: {msg}");
+            }
+            _ => panic!("缺视图必须在拉起 UAC 前失败"),
+        }
+    }
+
+    #[test]
+    fn registry_audit_writes_backup_delete_and_elevation_events() {
+        let conn = engine::rusqlite::Connection::open_in_memory().unwrap();
+        engine::db::migrate::migrate(&conn).unwrap();
+
+        let detail = with_reason(
+            &serde_json::json!({ "valueName": "MyApp" }),
+            "elevation",
+            "用户取消了 UAC 提权请求",
+        );
+        registry_audit(
+            &conn,
+            1_700_000_000,
+            "elevated",
+            "registry_elevation",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run\MyApp",
+            &detail,
+            "fail",
+            None,
+        );
+        registry_audit(
+            &conn,
+            1_700_000_001,
+            "user",
+            "registry_backup",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run\MyApp",
+            &serde_json::json!({ "backupPath": r"C:\data\registry_backups\x.reg" }),
+            "success",
+            None,
+        );
+        registry_audit(
+            &conn,
+            1_700_000_002,
+            "user",
+            "registry_delete",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run\MyApp",
+            &serde_json::json!({ "reason": "命中 L3 保护" }),
+            "denied",
+            Some("L3 保护"),
+        );
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT actor, action, detail, result, denial_reason
+                 FROM audit_log ORDER BY id",
+            )
+            .unwrap();
+        let rows: Vec<AuditRow> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].0, "elevated");
+        assert_eq!(rows[0].1, "registry_elevation");
+        assert_eq!(rows[0].3, "fail");
+        let parsed: serde_json::Value =
+            serde_json::from_str(rows[0].2.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["stage"], "elevation");
+        assert_eq!(parsed["reason"], "用户取消了 UAC 提权请求");
+
+        assert_eq!(rows[1].1, "registry_backup");
+        assert_eq!(rows[1].3, "success");
+
+        assert_eq!(rows[2].1, "registry_delete");
+        assert_eq!(rows[2].3, "denied");
+        assert_eq!(rows[2].4.as_deref(), Some("L3 保护"));
     }
 }

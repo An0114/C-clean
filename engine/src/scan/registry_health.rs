@@ -25,6 +25,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use rusqlite::Connection;
+
 use crate::scan::residual;
 use crate::scan::winreg::{self, RegRoot};
 
@@ -41,19 +43,18 @@ pub const RISK_L2: &str = "L2";
 pub const RISK_L3: &str = "L3";
 
 /// Run 键的三个位置（64 位 / 32 位 / 用户级）。
+pub const RUN_SUBKEY_HKLM_64: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const RUN_SUBKEY_HKLM_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+pub const RUN_SUBKEY_HKCU: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// 提权 exe 的视图白名单值。
+pub const ELEVATED_VIEW_64: &str = "64";
+pub const ELEVATED_VIEW_32: &str = "32";
+
 const RUN_SUBKEYS: &[(RegRoot, &str)] = &[
-    (
-        RegRoot::LocalMachine,
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-    ),
-    (
-        RegRoot::LocalMachine,
-        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
-    ),
-    (
-        RegRoot::CurrentUser,
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-    ),
+    (RegRoot::LocalMachine, RUN_SUBKEY_HKLM_64),
+    (RegRoot::LocalMachine, RUN_SUBKEY_HKLM_32),
+    (RegRoot::CurrentUser, RUN_SUBKEY_HKCU),
 ];
 
 /// 一条注册表健康项。
@@ -132,6 +133,67 @@ pub struct RegistryDeleteResult {
     pub failed: Vec<RegistryDeleteFailure>,
     /// 本次产生的备份文件路径（UI 要提示用户「备份在哪」）。
     pub backups: Vec<String>,
+}
+
+/// 通过后端复核、可进入备份/删除步骤的 Run 目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTargetReady {
+    /// 注册表根。
+    pub root: RegRoot,
+    /// 规范化后的键路径。
+    pub subkey: String,
+    /// 值名。
+    pub value_name: String,
+    /// 值数据（用于历史展示）。
+    pub value_data: String,
+    /// 完整键路径（`HKLM\Software\...\Run`）。
+    pub reg_path: String,
+    /// HKLM 必须走提权 exe；HKCU 留在当前进程。
+    pub needs_elevation: bool,
+    /// HKLM 提权视图（64 / 32）；HKCU 为 None。
+    pub elevation_view: Option<&'static str>,
+    /// 删除前导出的整键 `.reg` 内容。
+    pub backup_content: String,
+}
+
+/// 对单个 Run 目标的独立复核结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTargetAssessment {
+    /// 值已不存在（幂等跳过）。
+    Missing,
+    /// 根 / 键路径 / 值名非法。
+    Invalid { reason: String },
+    /// 命中 L3 红线。
+    DeniedL3 { reason: String },
+    /// 可以备份并删除。
+    Ready(RunTargetReady),
+}
+
+/// `registry_backup` 表的一条历史记录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryBackupEntry {
+    pub id: i64,
+    pub task_id: Option<i64>,
+    pub reg_path: String,
+    pub value_name: String,
+    pub value_data: String,
+    pub export_file_path: String,
+    pub created_at: i64,
+    pub result: String,
+    /// 备份文件当前是否仍存在（由后端实时检查）。
+    pub file_exists: bool,
+    /// `.reg` 文本预览（文件存在时读取前 16 KiB）。
+    pub content_preview: Option<String>,
+}
+
+/// 导出备份的结果。缺失文件按「未导出」返回，而不是抛错。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryBackupExport {
+    pub exported: bool,
+    pub path: Option<String>,
+    pub message: String,
 }
 
 // ===================== Run 键 =====================
@@ -482,94 +544,389 @@ pub fn scan_all(tasks_dir: &Path) -> RegistryHealthReport {
 
 // ===================== 删除（带 .reg 备份） =====================
 
-/// 删除若干 Run 键值，**每个键删前先导出 `.reg` 备份**。
+/// 校验 Run 值名，供主进程与提权 exe 两侧共用同一套规则。
+pub fn validate_run_value_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("注册表值名不能为空".to_string());
+    }
+    if name.chars().count() > 255 {
+        return Err("注册表值名过长（上限 255 字符）".to_string());
+    }
+    if name.trim() != name {
+        return Err("注册表值名不能包含首尾空白".to_string());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("注册表值名包含控制字符，拒绝".to_string());
+    }
+    if name.contains('\\') || name.contains('/') || name.contains('"') || name.contains("..") {
+        return Err("注册表值名包含非法字符，拒绝".to_string());
+    }
+    Ok(())
+}
+
+fn canonical_run_subkey(root: RegRoot, subkey: &str, strict_hkcu: bool) -> Option<String> {
+    if root == RegRoot::LocalMachine {
+        if subkey.eq_ignore_ascii_case(RUN_SUBKEY_HKLM_64) {
+            return Some(RUN_SUBKEY_HKLM_64.to_string());
+        }
+        if subkey.eq_ignore_ascii_case(RUN_SUBKEY_HKLM_32) {
+            return Some(RUN_SUBKEY_HKLM_32.to_string());
+        }
+        return None;
+    }
+    if subkey.eq_ignore_ascii_case(RUN_SUBKEY_HKCU) {
+        return Some(RUN_SUBKEY_HKCU.to_string());
+    }
+    if strict_hkcu {
+        return None;
+    }
+    let software_prefix = subkey
+        .get(..9)
+        .map(|p| p.eq_ignore_ascii_case("Software\\"))
+        .unwrap_or(false);
+    let valid = !subkey.is_empty()
+        && subkey.len() <= 512
+        && software_prefix
+        && !subkey.contains("..")
+        && !subkey.chars().any(|c| c.is_control());
+    valid.then(|| subkey.to_string())
+}
+
+/// Strict validation for the IPC path: HKLM only allows the two Run views;
+/// HKCU only allows the Run key.
+pub fn assess_run_target(target: &RunTarget) -> RunTargetAssessment {
+    assess_run_target_inner(target, true)
+}
+
+fn assess_run_target_inner(target: &RunTarget, strict_hkcu: bool) -> RunTargetAssessment {
+    let Some(root) = parse_root(&target.root) else {
+        return RunTargetAssessment::Invalid {
+            reason: format!("未知注册表根: {}", target.root),
+        };
+    };
+    if let Err(reason) = validate_run_value_name(&target.value_name) {
+        return RunTargetAssessment::Invalid { reason };
+    }
+    let Some(subkey) = canonical_run_subkey(root, &target.subkey, strict_hkcu) else {
+        return RunTargetAssessment::Invalid {
+            reason: if root == RegRoot::LocalMachine {
+                "提权白名单仅允许 HKLM Run（64/32 位）".to_string()
+            } else {
+                "HKCU 仅允许 Run 键路径".to_string()
+            },
+        };
+    };
+
+    let vals = winreg::values(root, &subkey);
+    let Some(v) = vals.iter().find(|v| v.name == target.value_name) else {
+        return RunTargetAssessment::Missing;
+    };
+
+    let cmd = v.as_string().unwrap_or_default();
+    let exe = extract_exe_path(&cmd).map(|p| residual::expand_env(&p));
+    let exists = exe
+        .as_deref()
+        .map(|p| Path::new(p).exists())
+        .unwrap_or(false);
+    let (risk, _) = classify_run_risk(&target.value_name, exe.as_deref(), exists);
+    if risk == RISK_L3 {
+        return RunTargetAssessment::DeniedL3 {
+            reason: "命中 L3 保护（系统组件或安全软件启动项），后端拒绝删除".to_string(),
+        };
+    }
+
+    let value_data = v
+        .as_string()
+        .unwrap_or_else(|| format!("(type={} bytes={})", v.kind, v.data.len()));
+    let reg_path = format!(r"{}\{}", root.short(), subkey);
+    let needs_elevation = root == RegRoot::LocalMachine;
+    let elevation_view = if needs_elevation {
+        if subkey.eq_ignore_ascii_case(RUN_SUBKEY_HKLM_64) {
+            Some(ELEVATED_VIEW_64)
+        } else {
+            Some(ELEVATED_VIEW_32)
+        }
+    } else {
+        None
+    };
+
+    RunTargetAssessment::Ready(RunTargetReady {
+        root,
+        subkey: subkey.clone(),
+        value_name: target.value_name.clone(),
+        value_data,
+        reg_path,
+        needs_elevation,
+        elevation_view,
+        backup_content: winreg::build_reg_export(root, &subkey, &vals),
+    })
+}
+
+/// Build a collision-resistant filename stem for one backed-up value.
+pub fn backup_file_stem(ready: &RunTargetReady) -> String {
+    let key = winreg::sanitize_file_stem(&ready.subkey);
+    let value = winreg::sanitize_file_stem(&ready.value_name);
+    let key_short: String = key.chars().take(80).collect();
+    let value_short: String = value.chars().take(80).collect();
+    let hash = fnv1a_32(format!("{}\\{}", ready.subkey, ready.value_name).as_bytes());
+    format!(
+        "{}-{}-{}-{:08x}",
+        ready.root.short(),
+        key_short,
+        value_short,
+        hash
+    )
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c9dc5;
+    for b in bytes {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
+
+/// Write the `.reg` backup for one prepared target.
+pub fn write_run_backup(
+    backup_dir: &Path,
+    ready: &RunTargetReady,
+    stamp: i64,
+) -> Result<PathBuf, String> {
+    let stem = backup_file_stem(ready);
+    winreg::write_reg_backup(backup_dir, &stem, &ready.backup_content, stamp)
+}
+
+/// Re-read the key after deletion; true means the value is still present.
+pub fn run_value_exists(root: RegRoot, subkey: &str, value_name: &str) -> bool {
+    winreg::values(root, subkey)
+        .iter()
+        .any(|v| v.name == value_name)
+}
+
+/// Display path for audit logs and UI failure rows.
+pub fn target_display_path(target: &RunTarget) -> String {
+    let root = parse_root(&target.root)
+        .map(|r| r.short().to_string())
+        .unwrap_or_else(|| target.root.clone());
+    format!("{}\\{}\\{}", root, target.subkey, target.value_name)
+}
+
+/// Delete Run values in-process (legacy helper for engine IPC tests).
 ///
-/// # fail-closed
-///
-/// 备份写不出来就**不删**——没有退路的删除不做。
-///
-/// # 后端独立复核风险等级
-///
-/// 不信任前端传上来的 `riskLevel`：删除前重新从注册表读值、重新算风险，
-/// L3 直接拒。否则前端被改一行就能删掉系统启动项。
+/// The Tauri command uses [`assess_run_target`] + [`write_run_backup`] and
+/// routes HKLM through the elevation binary. This helper keeps direct local
+/// deletion available for HKCU and unit tests.
 pub fn delete_run_values(
     backup_dir: &Path,
     targets: &[RunTarget],
     stamp: i64,
 ) -> RegistryDeleteResult {
     let mut result = RegistryDeleteResult::default();
-
-    // 同一个键只备份一次（同一 Run 键下删多个值时，重复导出是浪费）
-    let mut backed_up: Vec<(String, String)> = Vec::new();
-
     for t in targets {
-        let Some(root) = parse_root(&t.root) else {
-            result.failed.push(RegistryDeleteFailure {
-                name: t.value_name.clone(),
-                reason: format!("未知注册表根: {}", t.root),
-            });
-            continue;
-        };
-
-        // 1. 重新读值（不信前端）
-        let vals = winreg::values(root, &t.subkey);
-        let Some(v) = vals.iter().find(|v| v.name == t.value_name) else {
-            // 值已经不在了：幂等跳过，不算失败也不算成功
-            continue;
-        };
-
-        // 2. 重新判风险
-        let cmd = v.as_string().unwrap_or_default();
-        // 与 scan_run_keys 保持一致：先展开环境变量再判存在性
-        let exe = extract_exe_path(&cmd).map(|p| residual::expand_env(&p));
-        let exists = exe
-            .as_deref()
-            .map(|p| Path::new(p).exists())
-            .unwrap_or(false);
-        let (risk, _) = classify_run_risk(&t.value_name, exe.as_deref(), exists);
-        if risk == RISK_L3 {
-            result.failed.push(RegistryDeleteFailure {
-                name: t.value_name.clone(),
-                reason: "命中 L3 保护（系统组件或安全软件启动项），后端拒绝删除".to_string(),
-            });
-            continue;
-        }
-
-        // 3. 备份（fail-closed：备份不成功就不删）
-        let key_id = format!("{}|{}", t.root, t.subkey);
-        if !backed_up.iter().any(|(k, _)| k == &key_id) {
-            let content = winreg::build_reg_export(root, &t.subkey, &vals);
-            let stem = format!("{}-{}", root.short(), winreg::sanitize_file_stem(&t.subkey));
-            match winreg::write_reg_backup(backup_dir, &stem, &content, stamp) {
-                Ok(p) => {
-                    backed_up.push((key_id.clone(), p.to_string_lossy().to_string()));
-                    result.backups.push(p.to_string_lossy().to_string());
+        match assess_run_target_inner(t, false) {
+            RunTargetAssessment::Missing => continue,
+            RunTargetAssessment::Invalid { reason } | RunTargetAssessment::DeniedL3 { reason } => {
+                result.failed.push(RegistryDeleteFailure {
+                    name: t.value_name.clone(),
+                    reason,
+                });
+            }
+            RunTargetAssessment::Ready(ready) => {
+                match write_run_backup(backup_dir, &ready, stamp) {
+                    Ok(p) => result.backups.push(p.to_string_lossy().to_string()),
+                    Err(e) => {
+                        result.failed.push(RegistryDeleteFailure {
+                            name: t.value_name.clone(),
+                            reason: format!("备份失败，已中止删除：{e}"),
+                        });
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    // 备份失败 → 这条不删（没有退路的删除不做）
-                    result.failed.push(RegistryDeleteFailure {
-                        name: t.value_name.clone(),
-                        reason: format!("备份失败，已中止删除：{e}"),
-                    });
-                    continue;
+                match winreg::delete_value(ready.root, &ready.subkey, &ready.value_name) {
+                    Ok(()) => {
+                        if run_value_exists(ready.root, &ready.subkey, &ready.value_name) {
+                            result.failed.push(RegistryDeleteFailure {
+                                name: ready.value_name.clone(),
+                                reason: "删除后复查仍发现该值，可能权限不足".to_string(),
+                            });
+                        } else {
+                            result.deleted.push(ready.value_name);
+                        }
+                    }
+                    Err(e) => result.failed.push(RegistryDeleteFailure {
+                        name: ready.value_name,
+                        reason: e,
+                    }),
                 }
             }
         }
-
-        // 4. 删值（只删值，不删键——删键会连带干掉同键下其他程序的启动项）
-        match winreg::delete_value(root, &t.subkey, &t.value_name) {
-            Ok(()) => result.deleted.push(t.value_name.clone()),
-            Err(e) => result.failed.push(RegistryDeleteFailure {
-                name: t.value_name.clone(),
-                reason: e,
-            }),
-        }
     }
-
     result
 }
 
-/// `"HKLM"` / `"HKCU"` → [`RegRoot`]。
+// ===================== registry_backup 表 =====================
+
+/// Insert a pending backup record; callers update `result` after deletion.
+pub fn insert_registry_backup(
+    conn: &Connection,
+    reg_path: &str,
+    value_name: &str,
+    value_data: &str,
+    export_file_path: &str,
+    created_at: i64,
+) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO registry_backup
+            (reg_path, value_name, value_data, export_file_path, created_at, result)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+        rusqlite::params![
+            reg_path,
+            value_name,
+            value_data,
+            export_file_path,
+            created_at
+        ],
+    )
+    .map_err(|e| format!("insert registry_backup: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Update the final result of a backup record.
+pub fn update_registry_backup_result(
+    conn: &Connection,
+    id: i64,
+    result: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE registry_backup SET result = ?1 WHERE id = ?2",
+        rusqlite::params![result, id],
+    )
+    .map_err(|e| format!("update registry_backup result: {e}"))?;
+    Ok(())
+}
+
+fn read_backup_preview(path: &Path) -> Option<String> {
+    const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+    let bytes = std::fs::read(path).ok()?;
+    let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+    let mut text =
+        String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_PREVIEW_BYTES)]).to_string();
+    if truncated {
+        text.push_str("\n…（内容过长，已截断）");
+    }
+    Some(text)
+}
+
+fn registry_backup_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RegistryBackupEntry> {
+    let export_file_path: String = row.get(5)?;
+    let path = Path::new(&export_file_path);
+    let file_exists = path.is_file();
+    let content_preview = if file_exists {
+        read_backup_preview(path)
+    } else {
+        None
+    };
+    Ok(RegistryBackupEntry {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        reg_path: row.get(2)?,
+        value_name: row.get(3)?,
+        value_data: row.get(4)?,
+        export_file_path,
+        created_at: row.get(6)?,
+        result: row.get(7)?,
+        file_exists,
+        content_preview,
+    })
+}
+
+/// List registry backups, newest first.
+pub fn list_registry_backups(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<RegistryBackupEntry>, String> {
+    let limit = limit.clamp(1, 500);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, task_id, reg_path, value_name, value_data, export_file_path, created_at, result
+             FROM registry_backup
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| format!("prepare list registry_backup: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params![limit], registry_backup_from_row)
+        .map_err(|e| format!("query registry_backup: {e}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("row registry_backup: {e}"))
+}
+
+/// Fetch one registry backup record by id.
+pub fn get_registry_backup(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<RegistryBackupEntry>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, task_id, reg_path, value_name, value_data, export_file_path, created_at, result
+             FROM registry_backup
+             WHERE id = ?1",
+        )
+        .map_err(|e| format!("prepare get registry_backup: {e}"))?;
+    let mut rows = stmt
+        .query_map(rusqlite::params![id], registry_backup_from_row)
+        .map_err(|e| format!("query get registry_backup: {e}"))?;
+    match rows.next() {
+        Some(row) => row
+            .map(Some)
+            .map_err(|e| format!("row get registry_backup: {e}")),
+        None => Ok(None),
+    }
+}
+
+/// Export a backup by copying it into the app's export directory.
+///
+/// A missing source file is a normal state after cleanup; return
+/// `exported = false` with a user-readable message instead of an error.
+pub fn export_registry_backup(
+    entry: &RegistryBackupEntry,
+    dest_dir: &Path,
+) -> Result<RegistryBackupExport, String> {
+    let src = Path::new(&entry.export_file_path);
+    if !src.is_file() {
+        return Ok(RegistryBackupExport {
+            exported: false,
+            path: None,
+            message: "备份文件已不存在，可能已被移动或删除".to_string(),
+        });
+    }
+    let is_reg = src
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("reg"))
+        .unwrap_or(false);
+    if !is_reg {
+        return Ok(RegistryBackupExport {
+            exported: false,
+            path: None,
+            message: "备份记录不是 .reg 文件，拒绝导出".to_string(),
+        });
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("创建导出目录失败 {}: {e}", dest_dir.display()))?;
+    let dest = dest_dir.join(format!(
+        "registry-backup-{}-{}.reg",
+        entry.id, entry.created_at
+    ));
+    std::fs::copy(src, &dest).map_err(|e| format!("导出 .reg 备份失败 {}: {e}", dest.display()))?;
+    Ok(RegistryBackupExport {
+        exported: true,
+        path: Some(dest.to_string_lossy().to_string()),
+        message: format!("已导出到 {}", dest.display()),
+    })
+}
+
+/// `"HKLM"` / `"HKCU"` → [`RegRoot`].
 fn parse_root(s: &str) -> Option<RegRoot> {
     match s.to_ascii_uppercase().as_str() {
         "HKLM" | "HKEY_LOCAL_MACHINE" => Some(RegRoot::LocalMachine),

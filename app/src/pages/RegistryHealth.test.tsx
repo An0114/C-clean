@@ -54,6 +54,18 @@ const RUN_L3 = {
   deletable: false,
 };
 
+const RUN_HKLM_L2 = {
+  name: "HklmApp",
+  path: "C:\\Program Files\\HklmApp\\app.exe",
+  category: "run",
+  riskLevel: "L2",
+  recommendation: "第三方开机启动项。删除后该程序不再自动启动",
+  registryKey: "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+  valueName: "HklmApp",
+  exists: true,
+  deletable: true,
+};
+
 const UNINSTALL_ITEM = {
   name: "Google Chrome",
   path: "C:\\Program Files (x86)\\Chromebrowser",
@@ -322,5 +334,122 @@ describe("命令列横向滚动（task-082）", () => {
 
     const nameTd = screen.getByText("Everything").closest("td");
     expect(nameTd?.getAttribute("title")).toContain("CurrentVersion\\Run");
+  });
+});
+
+describe("issue #56：逐项确认与提权失败提示", () => {
+  it("批量删除逐项确认：第二项取消时只提交第一项", async () => {
+    vi.mocked(window.confirm)
+      .mockReturnValueOnce(true)
+      .mockReturnValueOnce(false);
+    mockInvoke();
+    render(<RegistryHealth />);
+    await screen.findByText("GhostLauncher");
+
+    fireEvent.click(screen.getByLabelText("选择 GhostLauncher"));
+    fireEvent.click(screen.getByLabelText("选择 Everything"));
+    expect(await screen.findByText(/批量删除将逐项确认/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText("删除并备份（2 项）"));
+
+    await waitFor(() => expect(callsOf("registry_health_delete")).toHaveLength(1));
+    expect(window.confirm).toHaveBeenCalledTimes(2);
+    expect(String(vi.mocked(window.confirm).mock.calls[0][0])).toContain("1/2");
+    expect(String(vi.mocked(window.confirm).mock.calls[1][0])).toContain("2/2");
+    expect(callsOf("registry_health_delete")[0]).toEqual({
+      targets: [
+        {
+          root: "HKCU",
+          subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          valueName: "GhostLauncher",
+        },
+      ],
+    });
+  });
+
+  it("HKLM 项删除带上 HKLM 目标（后端走提权 exe 白名单）", async () => {
+    mockInvoke({
+      registry_health_scan: () =>
+        Promise.resolve(ok({ ...REPORT, runItems: [RUN_HKLM_L2] })),
+      registry_health_delete: () =>
+        Promise.resolve(ok({ deleted: ["HklmApp"], failed: [], backups: ["C:\\bk\\hklm.reg"] })),
+    });
+    render(<RegistryHealth />);
+    await screen.findByText("HklmApp");
+
+    fireEvent.click(screen.getByLabelText("选择 HklmApp"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    await waitFor(() => expect(callsOf("registry_health_delete")).toHaveLength(1));
+    expect(callsOf("registry_health_delete")[0]).toEqual({
+      targets: [
+        {
+          root: "HKLM",
+          subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+          valueName: "HklmApp",
+        },
+      ],
+    });
+  });
+
+  it("提权被取消（2004）时明确报错，不显示已删除", async () => {
+    mockInvoke({
+      registry_health_scan: () =>
+        Promise.resolve(ok({ ...REPORT, runItems: [RUN_HKLM_L2] })),
+      registry_health_delete: () =>
+        Promise.resolve({
+          code: 2004,
+          message: "需要管理员权限，提权被取消",
+          data: null,
+        }),
+    });
+    render(<RegistryHealth />);
+    await screen.findByText("HklmApp");
+
+    fireEvent.click(screen.getByLabelText("选择 HklmApp"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    expect(await screen.findByText("未能删除")).toBeTruthy();
+    expect(screen.getByText(/提权被取消或失败/)).toBeTruthy();
+    expect(screen.queryByText(/已删除/)).toBeNull();
+  });
+
+  it("备份失败（2006）时明确报错，不显示已删除", async () => {
+    mockInvoke({
+      registry_health_delete: () =>
+        Promise.resolve({
+          code: 2006,
+          message: "注册表备份失败，删除已取消",
+          data: null,
+        }),
+    });
+    render(<RegistryHealth />);
+    await screen.findByText("GhostLauncher");
+
+    fireEvent.click(screen.getByLabelText("选择 GhostLauncher"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    expect(await screen.findByText("未能删除")).toBeTruthy();
+    expect(screen.getByText(/fail-closed/)).toBeTruthy();
+    expect(screen.queryByText(/已删除/)).toBeNull();
+  });
+
+  it("部分成功时不误导为全部成功，展示成功与失败数量", async () => {
+    mockInvoke({
+      registry_health_delete: () =>
+        Promise.resolve(ok({
+          deleted: ["GhostLauncher"],
+          failed: [{ name: "HklmApp", reason: "用户取消了 UAC 提权请求" }],
+          backups: ["C:\\bk\\1.reg", "C:\\bk\\2.reg"],
+        })),
+    });
+    render(<RegistryHealth />);
+    await screen.findByText("GhostLauncher");
+
+    fireEvent.click(screen.getByLabelText("选择 GhostLauncher"));
+    fireEvent.click(screen.getByText("删除并备份（1 项）"));
+
+    expect(await screen.findByText("已删除 1 个，失败 1 个")).toBeTruthy();
+    expect(screen.getByText(/用户取消了 UAC 提权请求/)).toBeTruthy();
   });
 });

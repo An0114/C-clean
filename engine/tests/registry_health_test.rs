@@ -6,8 +6,10 @@
 use std::path::Path;
 
 use engine::scan::registry_health::{
-    classify_run_risk, delete_run_values, extract_exe_path, parse_task_xml, scan_scheduled_tasks,
-    RunTarget, CATEGORY_TASK, RISK_L2, RISK_L3,
+    assess_run_target, classify_run_risk, delete_run_values, export_registry_backup,
+    extract_exe_path, get_registry_backup, insert_registry_backup, list_registry_backups,
+    parse_task_xml, scan_scheduled_tasks, update_registry_backup_result, RegistryBackupEntry,
+    RunTarget, RunTargetAssessment, CATEGORY_TASK, RISK_L2, RISK_L3,
 };
 use engine::scan::winreg::{
     build_reg_export, sanitize_file_stem, utf16_bytes_to_string, value_type, RegRoot, RegValue,
@@ -604,6 +606,260 @@ fn handler_delete_all_l3_returns_2002() {
     // 全部命中 L3 → 安全事件，必须 2002 而不是「静默 ok」
     assert_eq!(env.code, WHITELIST_DENIED.code);
     assert!(env.data.is_none());
+
+    remove_test_key(&sub);
+}
+
+// ===================== issue #56：严格白名单 / 备份落库 / 导出 =====================
+
+#[test]
+fn assess_run_target_rejects_non_run_and_unsafe_inputs() {
+    let hklm_run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let hkcu_run = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let bad = [
+        RunTarget {
+            root: "HKCR".to_string(),
+            subkey: hklm_run.to_string(),
+            value_name: "Ok".to_string(),
+        },
+        RunTarget {
+            root: "HKLM".to_string(),
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\RunOnce".to_string(),
+            value_name: "Ok".to_string(),
+        },
+        RunTarget {
+            root: "HKLM".to_string(),
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Run\..\Run".to_string(),
+            value_name: "Ok".to_string(),
+        },
+        RunTarget {
+            root: "HKCU".to_string(),
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\RunOnce".to_string(),
+            value_name: "Ok".to_string(),
+        },
+        RunTarget {
+            root: "HKCU".to_string(),
+            subkey: hkcu_run.to_string(),
+            value_name: r"Bad\Name".to_string(),
+        },
+        RunTarget {
+            root: "HKCU".to_string(),
+            subkey: hkcu_run.to_string(),
+            value_name: "Bad\"Name".to_string(),
+        },
+        RunTarget {
+            root: "HKCU".to_string(),
+            subkey: hkcu_run.to_string(),
+            value_name: " Bad".to_string(),
+        },
+        RunTarget {
+            root: "HKCU".to_string(),
+            subkey: hkcu_run.to_string(),
+            value_name: "a\nb".to_string(),
+        },
+    ];
+    for t in bad {
+        match assess_run_target(&t) {
+            RunTargetAssessment::Invalid { reason } => {
+                assert!(!reason.is_empty(), "拒绝原因不能为空: {:?}", t);
+            }
+            other => panic!("必须拒绝非法目标 {:?}，实际: {:?}", t, other),
+        }
+    }
+}
+
+#[test]
+fn assess_run_target_accepts_only_hardcoded_run_views_as_missing() {
+    let targets = [
+        RunTarget {
+            root: "HKLM".to_string(),
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            value_name: "C-Clean-No-Such-Value-56".to_string(),
+        },
+        RunTarget {
+            root: "HKLM".to_string(),
+            subkey: r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            value_name: "C-Clean-No-Such-Value-56".to_string(),
+        },
+        RunTarget {
+            root: "HKCU".to_string(),
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            value_name: "C-Clean-No-Such-Value-56".to_string(),
+        },
+    ];
+    for t in targets {
+        assert_eq!(
+            assess_run_target(&t),
+            RunTargetAssessment::Missing,
+            "合法 Run 路径下不存在的值应幂等跳过: {:?}",
+            t
+        );
+    }
+}
+
+#[test]
+fn registry_backup_persists_lists_previews_and_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = engine::db::conn::open(dir.path()).unwrap();
+    let backups_dir = dir.path().join("registry_backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+
+    let reg = "Windows Registry Editor Version 5.00\r\n\r\n\
+               [HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n\
+               \"TestEntry\"=\"D:\\\\App\\\\app.exe\"\r\n";
+    let backup_file = backups_dir.join("HKCU-Run-TestEntry-1700000000.reg");
+    std::fs::write(&backup_file, reg).unwrap();
+
+    let id = insert_registry_backup(
+        &conn,
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "TestEntry",
+        r"D:\App\app.exe",
+        &backup_file.to_string_lossy(),
+        1_700_000_000,
+    )
+    .unwrap();
+
+    let row = get_registry_backup(&conn, id)
+        .unwrap()
+        .expect("应能按 id 取回");
+    assert_eq!(row.value_name, "TestEntry");
+    assert_eq!(row.value_data, r"D:\App\app.exe");
+    assert_eq!(row.result, "pending");
+    assert!(row.file_exists);
+    assert!(row
+        .content_preview
+        .as_deref()
+        .unwrap()
+        .contains("TestEntry"));
+
+    // 新记录排在前面；缺失文件优雅标记。
+    let id2 = insert_registry_backup(
+        &conn,
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+        "Second",
+        r"C:\X\x.exe",
+        r"C:\nope\missing.reg",
+        1_700_000_100,
+    )
+    .unwrap();
+    update_registry_backup_result(&conn, id, "success").unwrap();
+    update_registry_backup_result(&conn, id2, "elevation_cancelled").unwrap();
+
+    let rows = list_registry_backups(&conn, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id2);
+    assert_eq!(rows[0].result, "elevation_cancelled");
+    assert!(!rows[0].file_exists);
+    assert!(rows[0].content_preview.is_none());
+    assert_eq!(rows[1].id, id);
+    assert_eq!(rows[1].result, "success");
+
+    // 导出复制到独立目录，内容与源一致。
+    let exports = dir.path().join("registry_exports");
+    let exported = export_registry_backup(&row, &exports).unwrap();
+    assert!(exported.exported);
+    let out = Path::new(exported.path.as_deref().unwrap());
+    assert!(out.is_file());
+    assert_eq!(std::fs::read_to_string(out).unwrap(), reg);
+
+    // 缺失文件不抛错，返回 exported=false 与用户可读原因。
+    let missing = get_registry_backup(&conn, id2).unwrap().unwrap();
+    let res = export_registry_backup(&missing, &exports).unwrap();
+    assert!(!res.exported);
+    assert!(res.path.is_none());
+    assert!(res.message.contains("已不存在"), "实际: {}", res.message);
+
+    // 非 .reg 文件拒绝导出。
+    let odd = backups_dir.join("notes.txt");
+    std::fs::write(&odd, "not a reg file").unwrap();
+    let odd_entry = RegistryBackupEntry {
+        id: 99,
+        task_id: None,
+        reg_path: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+        value_name: "Odd".to_string(),
+        value_data: "x".to_string(),
+        export_file_path: odd.to_string_lossy().to_string(),
+        created_at: 1,
+        result: "success".to_string(),
+        file_exists: true,
+        content_preview: None,
+    };
+    let refused = export_registry_backup(&odd_entry, &exports).unwrap();
+    assert!(!refused.exported);
+    assert!(
+        refused.message.contains("拒绝导出"),
+        "实际: {}",
+        refused.message
+    );
+}
+
+#[test]
+fn registry_backup_preview_truncates_large_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = engine::db::conn::open(dir.path()).unwrap();
+    let backups_dir = dir.path().join("registry_backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+
+    let big = "A".repeat(20 * 1024);
+    let backup_file = backups_dir.join("big-1.reg");
+    std::fs::write(&backup_file, &big).unwrap();
+    let id = insert_registry_backup(
+        &conn,
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "Big",
+        "x",
+        &backup_file.to_string_lossy(),
+        1,
+    )
+    .unwrap();
+
+    let row = get_registry_backup(&conn, id).unwrap().unwrap();
+    let preview = row.content_preview.expect("大文件也应有预览");
+    assert!(
+        preview.ends_with("已截断）"),
+        "超过 16KiB 必须标注截断，实际末尾: {:?}",
+        &preview[preview.len().saturating_sub(20)..]
+    );
+    assert!(preview.len() < 17 * 1024);
+}
+
+#[test]
+#[cfg(windows)]
+fn delete_aborts_when_backup_cannot_be_written() {
+    let sub = test_subkey("backup-fail");
+    remove_test_key(&sub);
+    write_test_value(&sub, "KeepMe", r"C:\Nope\ghost.exe");
+
+    // 用一个「文件」充当备份目录，create_dir_all 必然失败 → fail-closed。
+    let tmp = tempfile::tempdir().unwrap();
+    let blocked = tmp.path().join("blocked");
+    std::fs::write(&blocked, "file blocks directory creation").unwrap();
+
+    let r = delete_run_values(
+        &blocked,
+        &[RunTarget {
+            root: "HKCU".to_string(),
+            subkey: sub.clone(),
+            value_name: "KeepMe".to_string(),
+        }],
+        1_700_000_000,
+    );
+
+    assert!(r.deleted.is_empty(), "备份失败时不能删除: {:?}", r.deleted);
+    assert!(r.backups.is_empty());
+    assert_eq!(r.failed.len(), 1);
+    assert!(
+        r.failed[0].reason.contains("备份失败，已中止删除"),
+        "实际: {}",
+        r.failed[0].reason
+    );
+    // 值必须原样保留。
+    let remaining = engine::scan::winreg::values(RegRoot::CurrentUser, &sub);
+    assert!(
+        remaining.iter().any(|v| v.name == "KeepMe"),
+        "备份失败后值不能被删"
+    );
 
     remove_test_key(&sub);
 }

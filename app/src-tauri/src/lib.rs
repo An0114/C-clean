@@ -211,6 +211,8 @@ pub fn run() {
             // task-068：注册表健康中心（F 模块）
             commands::registry_health_scan,
             commands::registry_health_delete,
+            commands::registry_backup_list,
+            commands::registry_backup_export,
             // task-073：系统级定时扫描（任务计划）
             commands::auto_scan_enable,
             commands::auto_scan_disable,
