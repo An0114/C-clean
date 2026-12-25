@@ -374,6 +374,8 @@ mod tests {
             bytes_freed_total,
             disk_before_bytes: None,
             disk_after_bytes: None,
+            restore_point_name: None,
+            restore_point_seq: None,
         }
     }
 

@@ -183,6 +183,10 @@ interface ExecuteSummary {
   diskBeforeBytes?: number | null;
   /** task-063：清理后目标盘已用字节。 */
   diskAfterBytes?: number | null;
+  /** issue #58：本次清理前成功创建的系统还原点名称；未创建 / 跳过时为 null。 */
+  restorePointName?: string | null;
+  /** issue #58：本次清理前成功创建的系统还原点序号；未创建 / 跳过时为 null。 */
+  restorePointSeq?: number | null;
 }
 
 /** task-049：cleanup_retry_locked 响应体。 */
@@ -200,6 +204,11 @@ interface ResultState {
   refused: RefusedProcess[];
   /** task-063：最后一次清理的完整结果，供「导出报告」使用。 */
   summary?: ExecuteSummary;
+  /** issue #58：本次清理前成功创建的还原点（名称/序号）。 */
+  restorePointName?: string | null;
+  restorePointSeq?: number | null;
+  /** issue #58：还原点创建失败后，用户明确确认继续清理。 */
+  restorePointSkipped?: boolean;
 }
 
 /** `chrome.exe (PID 1234)` —— 与后端 audit_log 的拼法保持一致。 */
@@ -763,6 +772,7 @@ export default function Items({
           itemIds: ids,
           dryRunToken,
         });
+        let restorePointSkipped = false;
         if (env.code === 2007) {
           // 还原点创建失败（最常见原因：系统还原被关闭 / UAC 被拒）。
           // 让用户自己决定要不要继续——不替他做决定，但也不让流程卡死。
@@ -781,6 +791,7 @@ export default function Items({
             });
             return;
           }
+          restorePointSkipped = true;
           // 用户确认继续 → 带 skipRestorePoint 重调（后端在 2007 时已归还凭证）。
           env = await apiRaw<ExecuteSummary>("cleanup_execute", {
             itemIds: ids,
@@ -812,6 +823,9 @@ export default function Items({
           refused: [],
           // task-063：留着完整结果，供结果条上的「导出报告」使用。
           summary,
+          restorePointName: summary.restorePointName ?? null,
+          restorePointSeq: summary.restorePointSeq ?? null,
+          restorePointSkipped,
         });
         setSelected(new Set());
         // task-084 C2：清理落地后草稿作废，清掉（避免下次重开又恢复出已删路径）。
@@ -954,9 +968,38 @@ export default function Items({
       // 只是进度条不出现——用户仍能看到按钮变成「关闭并重试中…」。
     }
     try {
-      const resp = await api<RetryLockedResp>("cleanup_retry_locked", {
-        itemIds: locked.map((f) => f.itemId),
+      const lockedIds = locked.map((f) => f.itemId);
+      let env = await apiRaw<RetryLockedResp>("cleanup_retry_locked", {
+        itemIds: lockedIds,
       });
+      let restorePointSkipped = false;
+      if (env.code === 2007) {
+        // issue #58：重试删除同样可能先建还原点；失败时必须二次确认，不能静默继续。
+        const go = window.confirm(
+          "系统还原点创建失败。\n\n" +
+            "常见原因：系统还原功能未开启、UAC 提权被取消、或还原点磁盘空间不足。\n\n" +
+            "继续清理的话，文件仍会先移入保险箱（7 天内可恢复），但没有系统级回滚点。\n\n" +
+            "是否继续清理？",
+        );
+        if (!go) {
+          setResult({
+            tone: "fail",
+            headline: "已取消清理：系统还原点创建失败",
+            failures: [],
+            refused: [],
+          });
+          return;
+        }
+        restorePointSkipped = true;
+        env = await apiRaw<RetryLockedResp>("cleanup_retry_locked", {
+          itemIds: lockedIds,
+          skipRestorePoint: true,
+        });
+      }
+      if (env.code !== 0 || !env.data) {
+        throw new Error(env.message || `关闭并重试失败（code=${env.code}）`);
+      }
+      const resp = env.data;
       // task-052 G5：重试路径同样排除「已不存在」，否则会显示假失败。
       const failures = resp.summary.results.filter((r) => !r.deleted && !r.alreadyGone);
       const closedCount = resp.shutdown.closed.length;
@@ -974,6 +1017,9 @@ export default function Items({
               : `已关闭 ${closedCount} 个进程，仍失败 ${failures.length} 项`,
         failures,
         refused: resp.shutdown.refused,
+        restorePointName: resp.summary.restorePointName ?? null,
+        restorePointSeq: resp.summary.restorePointSeq ?? null,
+        restorePointSkipped,
       });
       // 无论成败都重拉清单、清空选中与预览。
       changeSelection(new Set());
@@ -1374,6 +1420,20 @@ export default function Items({
           }}
         >
           <div style={{ fontWeight: 600 }}>{result.headline}</div>
+
+          {/* issue #58：成功创建还原点时展示名称与序号；失败后用户确认继续则如实标注未创建。 */}
+          {(result.restorePointName || result.restorePointSeq != null) && (
+            <div style={{ fontSize: 12, marginTop: 6, lineHeight: 1.6 }}>
+              清理前已创建系统还原点：
+              {result.restorePointName ? ` ${result.restorePointName}` : ""}
+              {result.restorePointSeq != null ? `（#${result.restorePointSeq}）` : ""}
+            </div>
+          )}
+          {result.restorePointSkipped && (
+            <div style={{ fontSize: 12, marginTop: 6, lineHeight: 1.6 }}>
+              本次未创建系统还原点（已按您的确认继续清理）
+            </div>
+          )}
 
           {/* task-063：前后空间对比。两个值都拿到才显示——只有一侧时显示「—」没意义。 */}
           {result.summary?.diskBeforeBytes != null &&

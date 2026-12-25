@@ -291,7 +291,11 @@ pub struct WinsxsCleanupResult {
     /// 提权 exe 报告的退出码。
     pub exit_code: i32,
     /// 清理前建成的系统还原点序号；跳过了还原点时为 `None`。
+    #[serde(default)]
     pub restore_point_seq: Option<i64>,
+    /// issue #58：清理前建成的系统还原点名称；未创建 / 跳过时为 `None`。
+    #[serde(default)]
+    pub restore_point_name: Option<String>,
     /// DISM 输出尾部（最多 12 行，失败原因一定在尾部）。
     pub output_tail: String,
     /// 转发出去多少行进度。
@@ -340,16 +344,23 @@ pub fn cleanup(
 ) -> Result<WinsxsCleanupResult, WinsxsCleanupError> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    let restore_point_seq = if skip_restore_point {
-        // 用户已经在「还原点创建失败，是否继续清理？」里点了继续。
-        // 不建还原点，但**不掩盖事实**：结果里 restore_point_seq = None。
-        None
-    } else {
-        Some(
-            elevation::ensure_restore_point(conn, exe_path)
-                .map_err(WinsxsCleanupError::RestorePoint)?,
-        )
-    };
+    let decision = crate::restore::decide_restore_point(
+        crate::prefs::get_auto_create_restore_point(conn),
+        crate::restore::RestorePointTrigger::WinsxsCleanup,
+    );
+    let restore_point =
+        if skip_restore_point || decision != crate::restore::RestorePointDecision::Create {
+            // 用户已经在「还原点创建失败，是否继续清理？」里点了继续，
+            // 或设置中已关闭自动还原点：不建，但**不掩盖事实**（序号/名称为 None）。
+            None
+        } else {
+            Some(
+                elevation::ensure_restore_point(conn, exe_path)
+                    .map_err(WinsxsCleanupError::RestorePoint)?,
+            )
+        };
+    let restore_point_seq = restore_point.as_ref().map(|rp| rp.sequence);
+    let restore_point_name = restore_point.map(|rp| rp.name);
 
     // 行数统计放在闭包里做，而不是事后数 output：DISM 的输出可能被 tail_lines
     // 截断，事后数出来的不是「实际转发给用户的行数」。
@@ -365,6 +376,7 @@ pub fn cleanup(
         ok: r.ok,
         exit_code: r.exit_code,
         restore_point_seq,
+        restore_point_name,
         output_tail: tail_lines(&raw, 12),
         line_count: counter.load(Ordering::Relaxed),
     })

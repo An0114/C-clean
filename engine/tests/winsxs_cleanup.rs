@@ -54,6 +54,22 @@ fn skip_restore_point_goes_straight_to_dism() {
 }
 
 #[test]
+fn restore_point_disabled_by_preference_goes_straight_to_dism() {
+    let (_d, conn) = setup();
+    engine::prefs::set_auto_create_restore_point(&conn, false).unwrap();
+    let err = cleanup(&conn, std::path::Path::new(MISSING_EXE), false, &|_, _| {})
+        .expect_err("提权 exe 不存在时必须失败");
+
+    // 开关关闭 → 跳过还原点，直接进 DISM 阶段；证明 WinSxS 路径确实走统一开关/策略。
+    match err {
+        WinsxsCleanupError::Elevation(m) => {
+            assert!(m.contains("不存在"), "实际: {m}");
+        }
+        other => panic!("关闭还原点开关后应直接进 DISM 阶段，实际: {other:?}"),
+    }
+}
+
+#[test]
 fn progress_event_name_is_stable() {
     // 前端 listen 的事件名是硬编码字符串，改名不会编译报错，只会让进度条永远不动。
     assert_eq!(WINSXS_PROGRESS_EVENT, "winsxs://progress");
@@ -77,6 +93,7 @@ fn cleanup_result_serializes_camel_case() {
         ok: true,
         exit_code: 0,
         restore_point_seq: Some(42),
+        restore_point_name: Some("C-clean cleanup #0 2026-10-30 00:00:00".to_string()),
         output_tail: "The operation completed successfully.".to_string(),
         line_count: 3,
     };
@@ -84,6 +101,10 @@ fn cleanup_result_serializes_camel_case() {
     assert_eq!(v["ok"], serde_json::json!(true));
     assert_eq!(v["exitCode"], serde_json::json!(0));
     assert_eq!(v["restorePointSeq"], serde_json::json!(42));
+    assert_eq!(
+        v["restorePointName"],
+        serde_json::json!("C-clean cleanup #0 2026-10-30 00:00:00")
+    );
     assert_eq!(v["lineCount"], serde_json::json!(3));
     assert!(v["outputTail"]
         .as_str()
@@ -91,6 +112,7 @@ fn cleanup_result_serializes_camel_case() {
         .contains("completed successfully"));
     // 反面：绝不能出现 snake_case 键（出现过一次就是一片 undefined）
     assert!(v.get("restore_point_seq").is_none());
+    assert!(v.get("restore_point_name").is_none());
 }
 
 #[test]

@@ -260,14 +260,24 @@ fn auto_clean_l1(app: &AppHandle, o: &ScanOutcome) -> AutoCleanOutcome {
         return AutoCleanOutcome::safebox_skip();
     }
 
-    // 自动清理同样建系统还原点（验收③）。找不到提权 exe / 建失败 → 本轮跳过。
-    let Some(exe) = crate::commands::locate_elevation_exe(&paths) else {
-        eprintln!("[auto-clean] 提权 exe 未找到，跳过自动清理");
-        return AutoCleanOutcome::restore_skip();
-    };
-    if let Err(e) = engine::elevation::ensure_restore_point(&conn, &exe) {
-        eprintln!("[auto-clean] 还原点创建失败，跳过自动清理: {e}");
-        return AutoCleanOutcome::restore_skip();
+    // 自动清理同样遵循“清理前自动创建系统还原点”开关（验收③）：
+    // - 开关开启：找不到提权 exe / 建失败 → 本轮跳过（绝不在无兜底时后台裸奔删除）；
+    // - 开关关闭：按用户设置不建点，继续走保险箱清理。
+    let restore_decision = engine::restore::decide_restore_point(
+        engine::prefs::get_auto_create_restore_point(&conn),
+        engine::restore::RestorePointTrigger::AutoClean,
+    );
+    if restore_decision == engine::restore::RestorePointDecision::Create {
+        let Some(exe) = crate::commands::locate_elevation_exe(&paths) else {
+            eprintln!("[auto-clean] 提权 exe 未找到，跳过自动清理");
+            return AutoCleanOutcome::restore_skip();
+        };
+        if let Err(e) = engine::elevation::ensure_restore_point(&conn, &exe) {
+            eprintln!("[auto-clean] 还原点创建失败，跳过自动清理: {e}");
+            return AutoCleanOutcome::restore_skip();
+        }
+    } else {
+        eprintln!("[auto-clean] 清理前自动创建系统还原点已关闭，本次自动清理不建还原点");
     }
 
     // 走保险箱 + 复用 execute_items 的二次白名单校验与审计。

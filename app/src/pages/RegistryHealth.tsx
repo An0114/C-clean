@@ -53,6 +53,10 @@ interface RegistryDeleteResult {
   deleted: string[];
   failed: RegistryDeleteFailure[];
   backups: string[];
+  /** issue #58：删除前成功创建的系统还原点名称；未创建 / 跳过时为 null。 */
+  restorePointName?: string | null;
+  /** issue #58：删除前成功创建的系统还原点序号；未创建 / 跳过时为 null。 */
+  restorePointSeq?: number | null;
 }
 
 const RISK_L3 = "L3";
@@ -63,6 +67,8 @@ const CODE_WHITELIST_DENIED = 2002;
 const CODE_ELEVATION_DENIED = 2004;
 /** 注册表备份失败（engine::ipc::error_codes::REG_BACKUP_FAILED）。 */
 const CODE_REG_BACKUP_FAILED = 2006;
+/** 系统还原点创建失败（engine::ipc::error_codes::RESTOREPOINT_FAILED）。 */
+const CODE_RESTOREPOINT_FAILED = 2007;
 
 type InnerTab = "run" | "uninstall" | "task";
 
@@ -157,6 +163,7 @@ export default function RegistryHealth() {
   const [deleting, setDeleting] = useState(false);
   const [delResult, setDelResult] = useState<RegistryDeleteResult | null>(null);
   const [delError, setDelError] = useState("");
+  const [restorePointSkipped, setRestorePointSkipped] = useState(false);
 
   const scan = useCallback(async () => {
     setLoading(true);
@@ -211,8 +218,27 @@ export default function RegistryHealth() {
     setDeleting(true);
     setDelError("");
     setDelResult(null);
+    setRestorePointSkipped(false);
     try {
-      const env = await apiRaw<RegistryDeleteResult>("registry_health_delete", { targets });
+      let env = await apiRaw<RegistryDeleteResult>("registry_health_delete", { targets });
+      if (env.code === CODE_RESTOREPOINT_FAILED) {
+        // issue #58：注册表 Run 删除前同样建还原点；失败必须二次确认，不能静默继续。
+        const go = window.confirm(
+          "系统还原点创建失败。\n\n" +
+            "常见原因：系统还原功能未开启、UAC 提权被取消、或还原点磁盘空间不足。\n\n" +
+            "删除注册表启动项前仍会导出 .reg 备份，但没有系统级回滚点。\n\n" +
+            "是否继续删除？"
+        );
+        if (!go) {
+          setDelError("已取消删除：系统还原点创建失败");
+          return;
+        }
+        setRestorePointSkipped(true);
+        env = await apiRaw<RegistryDeleteResult>("registry_health_delete", {
+          targets,
+          skipRestorePoint: true,
+        });
+      }
       if (env.code === CODE_WHITELIST_DENIED) {
         setDelError("全部被安全红线拒绝：勾选项里有系统组件或安全软件启动项（L3）");
         return;
@@ -443,6 +469,18 @@ export default function RegistryHealth() {
                     ? `已删除 ${delResult.deleted.length} 个，失败 ${delResult.failed.length} 个`
                     : `删除未完成（${delResult.failed.length} 项失败）`}
               </div>
+              {(delResult.restorePointName || delResult.restorePointSeq != null) && (
+                <div style={{ marginTop: 4 }}>
+                  删除前已创建系统还原点：
+                  {delResult.restorePointName ? ` ${delResult.restorePointName}` : ""}
+                  {delResult.restorePointSeq != null ? `（#${delResult.restorePointSeq}）` : ""}
+                </div>
+              )}
+              {restorePointSkipped && (
+                <div style={{ marginTop: 4 }}>
+                  本次未创建系统还原点（已按您的确认继续删除）
+                </div>
+              )}
               {/* 备份路径必须显示：不告诉用户备份在哪，等于没备份 */}
               {delResult.backups.length > 0 && (
                 <div style={{ marginTop: 4 }}>

@@ -133,6 +133,12 @@ pub struct RegistryDeleteResult {
     pub failed: Vec<RegistryDeleteFailure>,
     /// 本次产生的备份文件路径（UI 要提示用户「备份在哪」）。
     pub backups: Vec<String>,
+    /// issue #58：删除前成功创建的系统还原点名称；未创建 / 跳过时为 None。
+    #[serde(default)]
+    pub restore_point_name: Option<String>,
+    /// issue #58：删除前成功创建的系统还原点序号；未创建 / 跳过时为 None。
+    #[serde(default)]
+    pub restore_point_seq: Option<i64>,
 }
 
 /// 通过后端复核、可进入备份/删除步骤的 Run 目标。

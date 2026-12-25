@@ -1155,6 +1155,103 @@ describe("issue #53 清理强制预演与风险门禁", () => {
   });
 });
 
+describe("issue #58：还原点结果展示与降级确认", () => {
+  const SUMMARY_NO_RESTORE = {
+    results: [],
+    deletedCount: 0,
+    failedCount: 0,
+    bytesFreedTotal: 0,
+  };
+
+  const SUMMARY_WITH_RESTORE = {
+    ...SUMMARY_NO_RESTORE,
+    restorePointName: "C-clean cleanup #0 2026-12-25 00:00:00",
+    restorePointSeq: 42,
+  };
+
+  it("清理成功时展示还原点名称与序号", async () => {
+    mockInvoke({ cleanup_execute: () => Promise.resolve(ok(SUMMARY_WITH_RESTORE)) });
+    await renderLoaded();
+    selectFirstRow();
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(screen.getByText(/清理前已创建系统还原点/)).toBeInTheDocument(),
+    );
+    const body = document.body.textContent ?? "";
+    expect(body).toContain("C-clean cleanup #0 2026-12-25 00:00:00");
+    expect(body).toContain("（#42）");
+  });
+
+  it("还原点失败（2007）取消后不重试并提示已取消", async () => {
+    mockInvoke({
+      cleanup_execute: () =>
+        Promise.resolve({ code: 2007, message: "restore point failed", data: null }),
+    });
+    await renderLoaded();
+    selectFirstRow();
+    const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockReset();
+    confirmMock.mockReturnValueOnce(true);
+    confirmMock.mockReturnValueOnce(false);
+    fireEvent.click(screen.getByText("清理已选"));
+
+    await waitFor(() =>
+      expect(screen.getByText(/已取消清理：系统还原点创建失败/)).toBeInTheDocument(),
+    );
+    expect(mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cleanup_execute")).toHaveLength(1);
+  });
+
+  it("还原点失败（2007）确认继续时如实标注本次未创建", async () => {
+    let execCount = 0;
+    mockInvoke({
+      cleanup_execute: () => {
+        execCount += 1;
+        if (execCount === 1) {
+          return Promise.resolve({ code: 2007, message: "restore point failed", data: null });
+        }
+        return Promise.resolve(ok(SUMMARY_NO_RESTORE));
+      },
+    });
+    await renderLoaded();
+    selectFirstRow();
+    clickCleanupConfirming();
+
+    await waitFor(() =>
+      expect(screen.getByText(/本次未创建系统还原点（已按您的确认继续清理）/)).toBeInTheDocument(),
+    );
+  });
+
+  it("重试时还原点失败（2007）确认继续后带 skipRestorePoint 并标注未创建", async () => {
+    await renderLoaded();
+    selectFirstRow();
+    clickCleanupConfirming();
+    await waitFor(() => expect(screen.getByText("关闭占用进程并重试")).toBeInTheDocument());
+
+    let retryCount = 0;
+    mockInvoke({
+      cleanup_retry_locked: () => {
+        retryCount += 1;
+        if (retryCount === 1) {
+          return Promise.resolve({ code: 2007, message: "restore point failed", data: null });
+        }
+        return Promise.resolve(ok(RETRY_RESP));
+      },
+    });
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(screen.getByText("关闭占用进程并重试"));
+
+    await waitFor(() =>
+      expect(screen.getByText("已关闭 1 个进程，重试成功 1 项")).toBeInTheDocument(),
+    );
+    const retryCalls = mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cleanup_retry_locked");
+    expect(retryCalls).toHaveLength(2);
+    expect(retryCalls[0][1]).toEqual({ itemIds: [1] });
+    expect(retryCalls[1][1]).toEqual({ itemIds: [1], skipRestorePoint: true });
+    expect(screen.getByText(/本次未创建系统还原点（已按您的确认继续清理）/)).toBeInTheDocument();
+  });
+});
+
 // ===================== issue #55：一键全量扫描结果展示 =====================
 
 const FULL_SCAN_SUMMARY: FullScanResult = {

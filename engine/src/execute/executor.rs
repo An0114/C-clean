@@ -57,6 +57,12 @@ pub struct ExecuteSummary {
     /// task-063：清理**后**目标盘已用字节数。
     #[serde(default)]
     pub disk_after_bytes: Option<u64>,
+    /// issue #58：本次清理前成功创建的系统还原点名称；未创建 / 跳过时为 None。
+    #[serde(default)]
+    pub restore_point_name: Option<String>,
+    /// issue #58：本次清理前成功创建的系统还原点序号；未创建 / 跳过时为 None。
+    #[serde(default)]
+    pub restore_point_seq: Option<i64>,
 }
 
 /// issue #53：DryRun 预演 / `dry_run_snapshot` 使用的完整待删清单条目。
@@ -171,16 +177,19 @@ pub fn log_restore_point(
     .map_err(|e| format!("log_restore_point: {e}"))
 }
 
-/// 判断这批 item 是否含 **L2 风险项**——有则清理前必须建系统还原点（task-062）。
+/// 判断这批 item 是否含 **L2 及以上风险项**——有则清理前必须建系统还原点
+///（task-062 / issue #58 统一阈值）。
 ///
 /// # 为什么只对 L2 触发
 ///
 /// - **L1**（缓存 / 临时文件）：删错了也能重建，为它弹一次 UAC + 等几十秒建还原点
 ///   是灾难级体验，用户会直接关掉这个功能；
-/// - **L2**（需逐项确认的高风险项）：PRD 要求「清理前自动创建还原点」；
-/// - **L3**：根本进不了 `cleanup_item` 表（红线在扫描侧就拦掉了）。
+/// - **L2+**（需逐项确认的高风险项）：PRD 要求「清理前自动创建还原点」；
+/// - **L3**：正常进不了 `cleanup_item` 表（红线在扫描侧就拦掉了），但若数据库
+///   出现脏值也按 L2+ 处理，绝不因等级字符串异常而跳过还原点。
 ///
-/// 所以判断依据就是「这批 id 里有没有 `risk_level = 'L2'` 的行」。
+/// 判定复用 [`crate::restore::risk_level_requires_restore_point`]，与
+/// [`crate::restore::decide_restore_point`] 的触发策略保持同一口径。
 ///
 /// # 失败语义
 ///
@@ -195,15 +204,22 @@ pub fn needs_restore_point(conn: &Connection, item_ids: &[i64]) -> Result<bool, 
         .take(item_ids.len())
         .collect::<Vec<_>>()
         .join(",");
-    let sql = format!(
-        "SELECT COUNT(*) FROM cleanup_item WHERE risk_level = 'L2' AND id IN ({placeholders})"
-    );
-    let n: i64 = conn
-        .query_row(&sql, rusqlite::params_from_iter(item_ids.iter()), |r| {
-            r.get(0)
+    let sql = format!("SELECT risk_level FROM cleanup_item WHERE id IN ({placeholders})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("needs_restore_point: {e}"))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(item_ids.iter()), |r| {
+            r.get::<_, String>(0)
         })
         .map_err(|e| format!("needs_restore_point: {e}"))?;
-    Ok(n > 0)
+    for row in rows {
+        let risk = row.map_err(|e| format!("needs_restore_point: {e}"))?;
+        if crate::restore::risk_level_requires_restore_point(&risk) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 编排：对每个 id 先 SELECT path，再过一次白名单（防 dryRun 到 execute 之间路径被改），
@@ -243,6 +259,32 @@ pub fn execute_items_with_safebox<'a, F>(
     conn: &Connection,
     external_deny: &[String],
     safebox_enabled: bool,
+    deleter_factory: F,
+) -> ExecuteSummary
+where
+    F: FnMut(i64, i64) -> Box<dyn Deleter + 'a>,
+{
+    execute_items_with_safebox_and_restore_point(
+        item_ids,
+        conn,
+        external_deny,
+        safebox_enabled,
+        None,
+        deleter_factory,
+    )
+}
+
+/// issue #58：同 [`execute_items_with_safebox`]，额外记录本次清理前成功创建的
+/// 还原点名称/序号，写入 `cleanup_task.restore_point_name` 并回传前端展示。
+///
+/// 还原点创建本身在命令层完成（需要路径与提权 exe）；这里只负责持久化与结果带出，
+/// 不改变删除、白名单或保险箱行为。
+pub fn execute_items_with_safebox_and_restore_point<'a, F>(
+    item_ids: &[i64],
+    conn: &Connection,
+    external_deny: &[String],
+    safebox_enabled: bool,
+    restore_point: Option<&crate::restore::RestorePointInfo>,
     mut deleter_factory: F,
 ) -> ExecuteSummary
 where
@@ -270,11 +312,13 @@ where
     let task_id = match conn.execute(
         "INSERT INTO cleanup_task
          (session_id, started_at, finished_at, disk_before_bytes, disk_after_bytes,
-          freed_bytes, success_count, fail_count, skip_count, dry_run_snapshot, safebox_enabled)
-         VALUES (NULL, ?1, ?1, 0, 0, 0, 0, 0, 0, ?2, ?3)",
+          freed_bytes, success_count, fail_count, skip_count, dry_run_snapshot,
+          restore_point_name, safebox_enabled)
+         VALUES (NULL, ?1, ?1, 0, 0, 0, 0, 0, 0, ?2, ?3, ?4)",
         params![
             now,
             &dry_run_snapshot_json(conn, item_ids),
+            restore_point.map(|rp| rp.name.as_str()),
             safebox_enabled as i64
         ],
     ) {
@@ -572,6 +616,8 @@ where
         bytes_freed_total,
         disk_before_bytes,
         disk_after_bytes,
+        restore_point_name: restore_point.map(|rp| rp.name.clone()),
+        restore_point_seq: restore_point.map(|rp| rp.sequence),
     }
 }
 
