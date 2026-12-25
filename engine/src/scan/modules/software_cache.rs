@@ -26,7 +26,7 @@ use serde::Deserialize;
 use std::path::Path;
 
 use crate::rules::env_expand;
-use crate::scan::modules::{scan_dir, ScanItem};
+use crate::scan::modules::ScanItem;
 use crate::scan::software_enum::SoftwareEntry;
 
 pub const MODULE_CODE: &str = "software_cache";
@@ -179,8 +179,23 @@ pub fn scan(
     rules: &SoftwareRules,
     builtin_prefixes: &[String],
 ) -> Vec<ScanItem> {
+    scan_with_cancel(inventory, rules, builtin_prefixes, || false)
+}
+
+pub fn scan_with_cancel<F>(
+    inventory: &[SoftwareEntry],
+    rules: &SoftwareRules,
+    builtin_prefixes: &[String],
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     for rule in &rules.software {
+        if is_cancelled() {
+            break;
+        }
         let Some(installed) = is_installed(rule, inventory) else {
             // 未安装 → 连目录都不去看，这是本模块存在的理由
             continue;
@@ -190,6 +205,9 @@ pub fn scan(
         let mut taken = 0usize;
 
         for raw in &rule.cache_paths {
+            if is_cancelled() {
+                break;
+            }
             if taken >= MAX_ITEMS_PER_RULE {
                 break;
             }
@@ -199,7 +217,13 @@ pub fn scan(
             if !Path::new(&root).is_dir() {
                 continue;
             }
-            for item in scan_dir(Path::new(&root), MODULE_CODE, &category, risk) {
+            for item in super::scan_dir_with_cancel(
+                Path::new(&root),
+                MODULE_CODE,
+                &category,
+                risk,
+                &mut is_cancelled,
+            ) {
                 // 逐文件判 L3：模板合法 ≠ 展开出来的每个文件都合法
                 let Ok(n) = crate::execute::normalize::normalize(&item.path) else {
                     continue;

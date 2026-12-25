@@ -66,8 +66,8 @@ pub struct ScanCancelState(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 /// `scan_cancel`：请求取消当前扫描（task-063）。
 ///
-/// **立即返回**，不等扫描真的停下——真正的停止发生在下一个脚本开始前
-/// （`ScanOrchestrator` 在每轮循环开头检查标志）。这样 IPC 不会卡住 UI。
+/// **立即返回**，不等扫描真的停下——真正的停止由编排器与各扫描模块内的取消
+/// 检查响应（模块之间、目录遍历与条目循环中都会读取标志）。这样 IPC 不会卡住 UI。
 ///
 /// 取消后**已扫描的结果保留**（`cleanup_item` 的行不删），用户刷新列表就能看到。
 #[tauri::command]
@@ -93,7 +93,7 @@ pub async fn scan_start(
     progress: tauri::State<'_, ProgressState>,
     cancel: tauri::State<'_, ScanCancelState>,
     paths: tauri::State<'_, AppPaths>,
-) -> Result<Envelope<engine::ipc::commands::scan_start::ScanStartResp>, String> {
+) -> Result<Envelope<engine::scan::orchestrator::ScanStartResult>, String> {
     let req = engine::ipc::commands::scan_start::ScanStartReq {
         scope: scope.clone(),
         target_drive,
@@ -120,8 +120,9 @@ pub async fn scan_start(
     let session_id = conn.last_insert_rowid();
 
     let emitter_guard = progress.0.lock().map_err(|e| e.to_string())?;
-    let mut orch =
-        ScanOrchestrator::new(session_id, &conn, &*emitter_guard).with_cancel(cancel.0.clone());
+    let mut orch = ScanOrchestrator::new(session_id, &conn, &*emitter_guard)
+        .with_cancel(cancel.0.clone())
+        .with_supplemental_scans(true);
     // task-077：只有显式指定时才限定盘；`None` 保持「全部固定盘」的老行为。
     if let Some(list) = selected {
         eprintln!("[scan_start] 限定扫描盘: {list:?}");
@@ -153,37 +154,57 @@ pub async fn scan_start(
     let outcome = orch.run_all(&paths.scripts_dir);
     drop(emitter_guard);
 
-    let status = match &outcome {
-        Ok(_) => "completed",
-        Err(_) => "failed",
-    };
+    let status = scan_session_status(&outcome);
     conn.execute(
         "UPDATE scan_session SET status = ?1, finished_at = unixepoch() WHERE id = ?2",
         (&status, &session_id),
     )
     .map_err(|e| e.to_string())?;
 
-    let msg = match outcome {
-        Ok(s) => format!(
-            "items={} bytes={} ok=[{}] failed=[{}] skipped=[{}] per_drive=[{}]",
-            s.total_items,
-            s.total_bytes,
-            s.scripts_succeeded.join(","),
-            s.scripts_failed.join(","),
-            s.scripts_skipped.join(","),
-            s.per_drive
-                .iter()
-                .map(|d| format!("{}:{}项/{}B", d.drive, d.items, d.bytes))
-                .collect::<Vec<_>>()
-                .join(" ")
+    let (msg, status, summary, error) = match outcome {
+        Ok(s) => {
+            let status = if s.cancelled { "cancelled" } else { "finished" };
+            let msg = format!(
+                "items={} bytes={} cancelled={} ok=[{}] failed=[{}] skipped=[{}] per_drive=[{}]",
+                s.total_items,
+                s.total_bytes,
+                s.cancelled,
+                s.scripts_succeeded.join(","),
+                s.scripts_failed.join(","),
+                s.scripts_skipped.join(","),
+                s.per_drive
+                    .iter()
+                    .map(|d| format!("{}:{}项/{}B", d.drive, d.items, d.bytes))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            (msg, status, Some(s), None)
+        }
+        Err(e) => (
+            format!("orchestrator failed: {e}"),
+            "failed",
+            None,
+            Some(e.to_string()),
         ),
-        Err(e) => format!("orchestrator failed: {e}"),
     };
     eprintln!("[scan_start] session={session_id} {msg}");
 
-    Ok(Envelope::ok(
-        engine::ipc::commands::scan_start::ScanStartResp { session_id },
-    ))
+    Ok(Envelope::ok(engine::scan::orchestrator::ScanStartResult {
+        session_id,
+        status,
+        summary,
+        error,
+    }))
+}
+
+fn scan_session_status(
+    outcome: &Result<engine::scan::OrchestratorSummary, engine::scan::OrchestratorError>,
+) -> &'static str {
+    match outcome {
+        Ok(summary) if summary.cancelled => "cancelled",
+        Ok(_) => "finished",
+        Err(_) => "failed",
+    }
 }
 
 // ===================== issue #53：GUI 清理 DryRun 预演门禁 =====================
@@ -2929,6 +2950,32 @@ mod dry_run_gate_tests {
 
         let without_token = dry_run_response_json(&resp, None);
         assert!(without_token.get("dryRunToken").is_none());
+    }
+}
+
+#[cfg(test)]
+mod scan_session_status_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_summary_is_persisted_as_cancelled() {
+        let summary = engine::scan::OrchestratorSummary {
+            cancelled: true,
+            ..Default::default()
+        };
+        assert_eq!(scan_session_status(&Ok(summary)), "cancelled");
+    }
+
+    #[test]
+    fn completed_and_failed_summaries_keep_terminal_semantics() {
+        assert_eq!(
+            scan_session_status(&Ok(engine::scan::OrchestratorSummary::default())),
+            "finished"
+        );
+        assert_eq!(
+            scan_session_status(&Err(engine::scan::OrchestratorError::AllScriptsFailed(5))),
+            "failed"
+        );
     }
 }
 

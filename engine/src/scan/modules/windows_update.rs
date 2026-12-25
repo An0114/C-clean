@@ -71,18 +71,35 @@ pub fn update_root(system_root: &Path) -> PathBuf {
 
 /// 扫描 `<system_root>\SoftwareDistribution\Download`。
 pub fn scan_at(system_root: &Path) -> Vec<ScanItem> {
-    scan_dir(
+    scan_at_with_cancel(system_root, || false)
+}
+
+/// 同 [`scan_at`]，但在目录遍历内部检查取消标志。
+pub fn scan_at_with_cancel<F>(system_root: &Path, mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
+    super::scan_dir_with_cancel(
         &update_root(system_root),
         MODULE_CODE,
         CATEGORY_UPDATE_DOWNLOAD,
         RISK_L2,
+        &mut is_cancelled,
     )
 }
 
 /// 读 `%SystemRoot%` 后扫描。**普通权限下通常返回空**（目录 ACL 限制）。
 pub fn scan() -> Vec<ScanItem> {
+    scan_with_cancel(|| false)
+}
+
+/// 同 [`scan`]，但在目录遍历内部检查取消标志。
+pub fn scan_with_cancel<F>(mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    scan_at(Path::new(&root))
+    scan_at_with_cancel(Path::new(&root), &mut is_cancelled)
 }
 
 /// A2：从规则库 `system` 组读路径后扫描（生产真值源）。
@@ -98,18 +115,32 @@ pub fn scan_from_rules(rules: &CacheRules) -> Vec<ScanItem> {
 
 /// task-086 5.5：规则驱动 + 增量缓存（生产主入口）。
 pub fn scan_from_rules_cached(rules: &CacheRules, conn: &rusqlite::Connection) -> Vec<ScanItem> {
-    crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES)
-        .into_iter()
-        .flat_map(|r| {
-            crate::scan::cache::scan_dir_cached(
-                conn,
-                Path::new(&r.root),
-                MODULE_CODE,
-                &r.category,
-                r.risk_level,
-            )
-        })
-        .collect()
+    scan_from_rules_cached_with_cancel(rules, conn, || false)
+}
+
+pub fn scan_from_rules_cached_with_cancel<F>(
+    rules: &CacheRules,
+    conn: &rusqlite::Connection,
+    mut is_cancelled: F,
+) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
+    let mut out = Vec::new();
+    for r in crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES) {
+        if is_cancelled() {
+            break;
+        }
+        out.extend(crate::scan::cache::scan_dir_cached_with_cancel(
+            conn,
+            Path::new(&r.root),
+            MODULE_CODE,
+            &r.category,
+            r.risk_level,
+            &mut is_cancelled,
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, cleanup, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import Dashboard from "./Dashboard";
+import Dashboard, { type FullScanResult } from "./Dashboard";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -425,5 +425,126 @@ describe("多盘环形图（task-077）", () => {
     // 等趋势图那块渲染完，确认磁盘卡片确实没出现
     await screen.findByText(/最近 30 天/);
     expect(screen.queryByText("磁盘空间")).toBeNull();
+  });
+});
+
+// ===================== issue #55：一键全量扫描结果闭环 =====================
+
+const FINISHED_SCAN: FullScanResult = {
+  sessionId: 42,
+  status: "finished",
+  summary: {
+    totalItems: 12,
+    totalBytes: 2048,
+    cancelled: false,
+    supplemental: {
+      residual: { registryItems: [1], fileItems: [1, 2], totalBytes: 100 },
+      bigFiles: {
+        categories: [],
+        topFiles: [1, 2, 3],
+        targetSpaces: [],
+        totalBytes: 100,
+        truncated: false,
+      },
+      registryHealth: {
+        runItems: [1],
+        uninstallItems: [],
+        taskItems: [1, 2],
+        taskScanAvailable: true,
+      },
+      winsxsManual: true,
+    },
+  },
+  error: null,
+};
+
+describe("一键全量扫描结果闭环（issue #55）", () => {
+  it("扫描成功完成后自动回调进入结果页", async () => {
+    mockInvoke({ scan_start: () => Promise.resolve(ok(FINISHED_SCAN)) });
+    const onScanResult = vi.fn();
+    render(<Dashboard onScanResult={onScanResult} />);
+
+    fireEvent.click(await screen.findByText("开始扫描"));
+
+    await waitFor(() => expect(onScanResult).toHaveBeenCalledWith(FINISHED_SCAN, true));
+    expect(callsOf("scan_start")).toEqual([{ scope: "full", targetDrive: null }]);
+  });
+
+  it("取消扫描时停留仪表盘、保留结果并提供手动查看入口", async () => {
+    const cancelled: FullScanResult = {
+      ...FINISHED_SCAN,
+      status: "cancelled",
+      summary: { ...FINISHED_SCAN.summary!, cancelled: true },
+    };
+    mockInvoke({ scan_start: () => Promise.resolve(ok(cancelled)) });
+    const onScanResult = vi.fn();
+    render(<Dashboard onScanResult={onScanResult} />);
+
+    fireEvent.click(await screen.findByText("开始扫描"));
+
+    expect(await screen.findByText("扫描已取消，已取得的结果保留。")).toBeTruthy();
+    expect(onScanResult).toHaveBeenCalledWith(cancelled, false);
+    expect(onScanResult).not.toHaveBeenCalledWith(cancelled, true);
+
+    fireEvent.click(screen.getByText("查看已取得结果"));
+    expect(onScanResult).toHaveBeenLastCalledWith(cancelled, true);
+  });
+
+  it("扫描失败时不自动跳转，提供查看已保留结果入口", async () => {
+    const failed: FullScanResult = {
+      sessionId: 43,
+      status: "failed",
+      summary: null,
+      error: "AllScriptsFailed(5)",
+    };
+    mockInvoke({ scan_start: () => Promise.resolve(ok(failed)) });
+    const onScanResult = vi.fn();
+    render(<Dashboard onScanResult={onScanResult} />);
+
+    fireEvent.click(await screen.findByText("开始扫描"));
+
+    expect(await screen.findByText("扫描失败")).toBeTruthy();
+    expect(onScanResult).toHaveBeenCalledWith(failed, false);
+    expect(onScanResult).not.toHaveBeenCalledWith(failed, true);
+
+    fireEvent.click(screen.getByText("查看已保留结果"));
+    expect(onScanResult).toHaveBeenLastCalledWith(failed, true);
+  });
+
+  it("取消按钮只置位后端取消标志，界面立即进入正在停止状态", async () => {
+    let resolveScan: (v: unknown) => void = () => {};
+    const pending = new Promise((r) => {
+      resolveScan = r;
+    });
+    mockInvoke({
+      scan_start: () => pending,
+      scan_cancel: () => Promise.resolve(ok(true)),
+    });
+    render(<Dashboard />);
+
+    fireEvent.click(await screen.findByText("开始扫描"));
+    fireEvent.click(await screen.findByText("取消扫描"));
+
+    expect(await screen.findByText("正在停止…")).toBeTruthy();
+    await waitFor(() => expect(callsOf("scan_cancel")).toHaveLength(1));
+
+    await act(async () => {
+      resolveScan(ok({ ...FINISHED_SCAN, status: "cancelled" }));
+      await pending;
+    });
+  });
+
+  it("IPC 失败时显示失败原因且不触发自动跳转", async () => {
+    mockInvoke({ scan_start: () => Promise.reject(new Error("ipc down")) });
+    const onScanResult = vi.fn();
+    const onViewResults = vi.fn();
+    render(<Dashboard onScanResult={onScanResult} onViewResults={onViewResults} />);
+
+    fireEvent.click(await screen.findByText("开始扫描"));
+
+    expect(await screen.findByText(/ipc down/)).toBeTruthy();
+    expect(onScanResult).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("查看清理列表"));
+    expect(onViewResults).toHaveBeenCalledTimes(1);
   });
 });

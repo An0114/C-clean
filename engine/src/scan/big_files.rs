@@ -159,20 +159,37 @@ impl Default for TopFilesOptions {
 /// 就把该分类标成 0 并附说明，其余三类照常返回。理由：用户点「扫描」是想看全景，
 /// 因为一个文件读不到就整页报错，等于什么都看不到。
 pub fn scan_all(root: &Path, opts: TopFilesOptions) -> BigFilesReport {
+    scan_all_with_cancel(root, opts, || false)
+}
+
+pub fn scan_all_with_cancel<F>(
+    root: &Path,
+    opts: TopFilesOptions,
+    mut is_cancelled: F,
+) -> BigFilesReport
+where
+    F: FnMut() -> bool,
+{
     let started = Instant::now();
 
     let categories = vec![
         scan_hiberfil(root),
-        scan_windows_old(root, opts),
-        scan_recycle_bin(root),
+        scan_windows_old_with_cancel(root, opts, &mut is_cancelled),
+        scan_recycle_bin_with_cancel(root, &mut is_cancelled),
     ];
 
-    let (top_files, scanned_entries, truncated) = scan_top_files(root, opts);
+    let (top_files, scanned_entries, mut truncated) =
+        scan_top_files_with_cancel(root, opts, &mut is_cancelled);
+    truncated |= is_cancelled();
 
     // task-084 A1：目标空间另行扫描，独立 category 分组返回前端。
     // 目标空间**不计入** total_bytes（可能和 Top100 重复，见字段注释），
     // 元组第二项是全目标空间合计，供前端 / 后续跨盘扩展使用。
-    let (target_spaces, _target_total) = scan_target_spaces();
+    let (target_spaces, _target_total) = if is_cancelled() {
+        (Vec::new(), 0)
+    } else {
+        scan_target_spaces_with_cancel(&mut is_cancelled)
+    };
 
     let mut total_bytes: u64 = categories.iter().map(|c| c.size_bytes).sum();
     for f in &top_files {
@@ -185,7 +202,7 @@ pub fn scan_all(root: &Path, opts: TopFilesOptions) -> BigFilesReport {
         target_spaces,
         total_bytes,
         scanned_entries,
-        truncated,
+        truncated: truncated || is_cancelled(),
         elapsed_ms: started.elapsed().as_millis() as u64,
     }
 }
@@ -214,57 +231,79 @@ pub fn scan_all(root: &Path, opts: TopFilesOptions) -> BigFilesReport {
 /// - `total_bytes` 重算 = 分类卡之和 + Top 之和（不重复计数，跨盘也不重叠）；
 /// - `scanned_entries` / `truncated` 累加/或上所有盘。
 pub fn scan_all_drives(opts: TopFilesOptions) -> BigFilesReport {
+    scan_all_drives_with_cancel(opts, || false)
+}
+
+/// 只扫描指定固定盘；语义与 [`scan_all_drives`] 一致，并在盘/目录/条目层级检查取消。
+pub fn scan_drives_with_cancel<F>(
+    drives: &[char],
+    opts: TopFilesOptions,
+    mut is_cancelled: F,
+) -> BigFilesReport
+where
+    F: FnMut() -> bool,
+{
     let started = Instant::now();
-    let sys_letter = system_drive_letter();
-
-    let mut categories: Vec<BigFileItem> = Vec::new();
-    let mut top_files: Vec<BigFileItem> = Vec::new();
-    let mut target_spaces: Vec<BigFileItem> = Vec::new();
-    let mut scanned_entries: u64 = 0;
+    let system_letter = system_drive_letter();
+    let selected: Vec<_> = fixed_drives()
+        .into_iter()
+        .filter(|d| drives.iter().any(|x| x.eq_ignore_ascii_case(&d.letter)))
+        .collect();
+    let mut categories = Vec::new();
+    let mut top_files = Vec::new();
+    let mut target_spaces = Vec::new();
+    let mut scanned_entries = 0u64;
     let mut truncated = false;
-
-    for drive in fixed_drives() {
-        let letter = drive.letter;
-        let root = PathBuf::from(format!("{letter}:\\"));
-        if letter == sys_letter {
-            // 系统盘：完整语义（分类卡 + 目标空间 + Top）。
-            let r = scan_all(&root, opts);
-            categories = r.categories;
-            target_spaces = r.target_spaces;
-            top_files.extend(r.top_files);
-            scanned_entries += r.scanned_entries;
-            truncated |= r.truncated;
+    for drive in selected {
+        if is_cancelled() {
+            truncated = true;
+            break;
+        }
+        let root = PathBuf::from(format!("{}:\\", drive.letter));
+        if drive.letter == system_letter {
+            let report = scan_all_with_cancel(&root, opts, &mut is_cancelled);
+            categories = report.categories;
+            target_spaces = report.target_spaces;
+            top_files.extend(report.top_files);
+            scanned_entries += report.scanned_entries;
+            truncated |= report.truncated;
         } else {
-            // 非系统盘：只有 Top 大文件。
-            let (items, scanned, trunc) = scan_top_files(&root, opts);
+            let (items, scanned, was_truncated) =
+                scan_top_files_with_cancel(&root, opts, &mut is_cancelled);
             top_files.extend(items);
             scanned_entries += scanned;
-            truncated |= trunc;
+            truncated |= was_truncated;
         }
     }
-
-    // 按盘分组 + 组内确定性排序：盘字母升序，组内大小降序，同大小按路径升序。
     top_files.sort_by(|a, b| {
         a.drive_letter
             .cmp(&b.drive_letter)
             .then(b.size_bytes.cmp(&a.size_bytes))
             .then(a.path.cmp(&b.path))
     });
-
-    let mut total_bytes: u64 = categories.iter().map(|c| c.size_bytes).sum();
-    for f in &top_files {
-        total_bytes = total_bytes.saturating_add(f.size_bytes);
-    }
-
+    let total_bytes = categories
+        .iter()
+        .map(|c| c.size_bytes)
+        .chain(top_files.iter().map(|f| f.size_bytes))
+        .fold(0u64, u64::saturating_add);
+    let cancelled = is_cancelled();
     BigFilesReport {
         categories,
         top_files,
         target_spaces,
         total_bytes,
         scanned_entries,
-        truncated,
+        truncated: truncated || cancelled,
         elapsed_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+pub fn scan_all_drives_with_cancel<F>(opts: TopFilesOptions, is_cancelled: F) -> BigFilesReport
+where
+    F: FnMut() -> bool,
+{
+    let drives: Vec<char> = fixed_drives().into_iter().map(|d| d.letter).collect();
+    scan_drives_with_cancel(&drives, opts, is_cancelled)
 }
 
 /// task-084 A1：目标空间大文件扫描（**只读**，沿用 E 模块定位）。
@@ -278,6 +317,14 @@ pub fn scan_all_drives(opts: TopFilesOptions) -> BigFilesReport {
 /// **只读不删**——目标空间里的可能是用户正在用的文件（下载一半的安装包、正在写的文档），
 /// 任何自动删除都是事故。返回 `(Vec<BigFileItem>, 各类别子树合计)` 两组，前端按类别分组。
 pub fn scan_target_spaces() -> (Vec<BigFileItem>, u64) {
+    scan_target_spaces_with_cancel(|| false)
+}
+
+/// Scan selected fixed drives only while retaining the existing per drive behavior.
+pub fn scan_target_spaces_with_cancel<F>(mut is_cancelled: F) -> (Vec<BigFileItem>, u64)
+where
+    F: FnMut() -> bool,
+{
     let mut out: Vec<BigFileItem> = Vec::new();
     let mut total: u64 = 0;
 
@@ -285,14 +332,15 @@ pub fn scan_target_spaces() -> (Vec<BigFileItem>, u64) {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
 
     // Downloads：不设大小门槛，取最大的 20 个。
-    if !profile.is_empty() {
+    if !profile.is_empty() && !is_cancelled() {
         let d = Path::new(&profile).join("Downloads");
-        let (items, sum) = scan_target_dir(
+        let (items, sum) = scan_target_dir_with_cancel(
             &d,
             0,
             target_space_cfg::DOWNLOADS_TOP,
             CATEGORY_TARGET_DOWNLOADS,
             "你的下载文件，确认不需要后手动删除；本工具不代删",
+            &mut is_cancelled,
         );
         out.extend(items);
         total = total.saturating_add(sum);
@@ -312,26 +360,31 @@ pub fn scan_target_spaces() -> (Vec<BigFileItem>, u64) {
             "桌面大文件（>100MB），整理到别处可释放系统盘空间",
         ),
     ] {
-        let (items, sum) = scan_target_dir(
+        if is_cancelled() {
+            break;
+        }
+        let (items, sum) = scan_target_dir_with_cancel(
             Path::new(&root_str),
             min,
             TopFilesOptions::default().limit,
             cat,
             rec,
+            &mut is_cancelled,
         );
         out.extend(items);
         total = total.saturating_add(sum);
     }
 
     // Temp 大文件：>50MB，属于可安全清理的临时生成物。
-    if !local.is_empty() {
+    if !local.is_empty() && !is_cancelled() {
         let d = Path::new(&local).join("Temp");
-        let (items, sum) = scan_target_dir(
+        let (items, sum) = scan_target_dir_with_cancel(
             &d,
             target_space_cfg::TEMP_MIN,
             TopFilesOptions::default().limit,
             CATEGORY_TARGET_TEMP,
             "临时目录大文件（>50MB），可安全删除，程序会用时会重建",
+            &mut is_cancelled,
         );
         out.extend(items);
         total = total.saturating_add(sum);
@@ -344,13 +397,17 @@ pub fn scan_target_spaces() -> (Vec<BigFileItem>, u64) {
 ///
 /// 遍历策略与 [`walk_collect`] 一致：显式栈 BFS + 最小堆维护 TopN + 不跟随 reparse point +
 /// 读盘错误跳过。返回 `(TopN 文件列表, 该目录子树总字节)`。
-fn scan_target_dir(
+fn scan_target_dir_with_cancel<F>(
     root: &Path,
     min_size_bytes: u64,
     top_n: usize,
     category: &str,
     recommendation: &str,
-) -> (Vec<BigFileItem>, u64) {
+    is_cancelled: F,
+) -> (Vec<BigFileItem>, u64)
+where
+    F: FnMut() -> bool,
+{
     let mut total: u64 = 0;
     let mut heap: BinaryHeap<Reverse<(u64, PathBuf)>> = BinaryHeap::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
@@ -359,7 +416,11 @@ fn scan_target_dir(
     }
 
     let mut scanned: u64 = 0;
+    let mut is_cancelled = is_cancelled;
     while let Some(dir) = queue.pop_front() {
+        if is_cancelled() {
+            break;
+        }
         if scanned >= target_space_cfg::MAX_ENTRIES {
             break;
         }
@@ -368,6 +429,9 @@ fn scan_target_dir(
             Err(_) => continue,
         };
         for entry in entries.flatten() {
+            if is_cancelled() {
+                break;
+            }
             scanned += 1;
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
@@ -445,6 +509,17 @@ pub fn scan_hiberfil(root: &Path) -> BigFileItem {
 /// 目录可能几十 GB、几十万文件，所以**沿用 Top100 的条目/时间上限**——
 /// 否则光这一项就能把扫描拖到分钟级。
 pub fn scan_windows_old(root: &Path, opts: TopFilesOptions) -> BigFileItem {
+    scan_windows_old_with_cancel(root, opts, || false)
+}
+
+fn scan_windows_old_with_cancel<F>(
+    root: &Path,
+    opts: TopFilesOptions,
+    is_cancelled: F,
+) -> BigFileItem
+where
+    F: FnMut() -> bool,
+{
     let path = root.join("Windows.old");
     if !path.is_dir() {
         return BigFileItem {
@@ -455,7 +530,7 @@ pub fn scan_windows_old(root: &Path, opts: TopFilesOptions) -> BigFileItem {
             recommendation: "不存在——没有跨版本升级残留，无需处理".to_string(),
         };
     }
-    let w = walk_collect(&path, &[], opts);
+    let w = walk_collect(&path, &[], opts, is_cancelled);
     let recommendation = if w.truncated {
         "跨版本升级残留。目录过大未扫完，实际占用可能更多；用「磁盘清理 → 清理系统文件」删除"
             .to_string()
@@ -477,6 +552,13 @@ pub fn scan_windows_old(root: &Path, opts: TopFilesOptions) -> BigFileItem {
 /// 所有用户拖进去的东西）；API 不可用时退回遍历 `$Recycle.Bin`（只能看到
 /// 当前用户自己的，会偏小——建议文案里如实说明）。
 pub fn scan_recycle_bin(root: &Path) -> BigFileItem {
+    scan_recycle_bin_with_cancel(root, || false)
+}
+
+fn scan_recycle_bin_with_cancel<F>(root: &Path, is_cancelled: F) -> BigFileItem
+where
+    F: FnMut() -> bool,
+{
     let drive = drive_root(root);
 
     #[cfg(windows)]
@@ -496,7 +578,7 @@ pub fn scan_recycle_bin(root: &Path) -> BigFileItem {
     BigFileItem {
         drive_letter: drive_letter_str(&bin),
         path: bin.to_string_lossy().to_string(),
-        size_bytes: dir_total_bytes(&bin),
+        size_bytes: dir_total_bytes_with_cancel(&bin, is_cancelled),
         category: CATEGORY_RECYCLE_BIN.to_string(),
         recommendation: "打开回收站确认无需恢复后，右键「清空回收站」（当前统计可能不含其他用户）"
             .to_string(),
@@ -509,7 +591,27 @@ pub fn scan_recycle_bin(root: &Path) -> BigFileItem {
 /// 以后统计别的大目录也能用），顺带让单测能在临时目录上直接验证求和逻辑——
 /// 真回收站没法在单测里伪造（`SHQueryRecycleBinW` 查的是整盘）。
 pub fn dir_total_bytes(dir: &Path) -> u64 {
-    walk_collect(dir, &[], TopFilesOptions::default()).total_bytes
+    dir_total_bytes_with_cancel(dir, || false)
+}
+
+/// Recursively count directory bytes while checking cancellation between entries.
+pub fn dir_total_bytes_with_cancel<F>(dir: &Path, is_cancelled: F) -> u64
+where
+    F: FnMut() -> bool,
+{
+    dir_total_bytes_with_budget(dir, TopFilesOptions::default().budget, is_cancelled)
+}
+
+/// Count bytes with a caller supplied time budget and cancellation predicate.
+pub fn dir_total_bytes_with_budget<F>(dir: &Path, budget: Duration, is_cancelled: F) -> u64
+where
+    F: FnMut() -> bool,
+{
+    let opts = TopFilesOptions {
+        budget,
+        ..TopFilesOptions::default()
+    };
+    walk_collect(dir, &[], opts, is_cancelled).total_bytes
 }
 
 /// 遍历结果（4 个返回值用结构体比 4 元组好读，也不容易接错位置）。
@@ -574,7 +676,18 @@ fn query_recycle_bin_api(_drive_root: &str) -> Result<u64, String> {
 
 /// Top100 大文件。返回 `(列表, 遍历条目数, 是否被上限截断)`。
 pub fn scan_top_files(root: &Path, opts: TopFilesOptions) -> (Vec<BigFileItem>, u64, bool) {
-    let w = walk_collect(root, ROOT_SKIP_FILES, opts);
+    scan_top_files_with_cancel(root, opts, || false)
+}
+
+pub fn scan_top_files_with_cancel<F>(
+    root: &Path,
+    opts: TopFilesOptions,
+    is_cancelled: F,
+) -> (Vec<BigFileItem>, u64, bool)
+where
+    F: FnMut() -> bool,
+{
+    let w = walk_collect(root, ROOT_SKIP_FILES, opts, is_cancelled);
     (w.items, w.scanned_entries, w.truncated)
 }
 
@@ -639,7 +752,15 @@ pub fn should_skip_root_file(name: &str) -> bool {
 /// - **不跟随 reparse point**：junction / symlink 会造成无限循环与重复计数；
 /// - 任何 `read_dir` / `metadata` 错误都**跳过继续**，不中断整次扫描
 ///   （用户目录里 ACL 拒绝访问的子目录很常见，为它整次失败没有意义）。
-fn walk_collect(root: &Path, skip_root_files: &[&str], opts: TopFilesOptions) -> WalkResult {
+fn walk_collect<F>(
+    root: &Path,
+    skip_root_files: &[&str],
+    opts: TopFilesOptions,
+    mut is_cancelled: F,
+) -> WalkResult
+where
+    F: FnMut() -> bool,
+{
     let deadline = Instant::now() + opts.budget;
     let mut total: u64 = 0;
     let mut scanned: u64 = 0;
@@ -651,6 +772,10 @@ fn walk_collect(root: &Path, skip_root_files: &[&str], opts: TopFilesOptions) ->
     queue.push_back((root.to_path_buf(), true));
 
     while let Some((dir, is_root)) = queue.pop_front() {
+        if is_cancelled() {
+            truncated = true;
+            break;
+        }
         // 每处理 512 个目录检查一次时间，`Instant::now()` 不便宜，别每次循环都调。
         if Instant::now() >= deadline {
             truncated = true;
@@ -664,6 +789,9 @@ fn walk_collect(root: &Path, skip_root_files: &[&str], opts: TopFilesOptions) ->
         };
 
         for entry in entries.flatten() {
+            if is_cancelled() {
+                break;
+            }
             scanned += 1;
             if scanned >= opts.max_entries {
                 truncated = true;
@@ -721,6 +849,9 @@ fn walk_collect(root: &Path, skip_root_files: &[&str], opts: TopFilesOptions) ->
         if truncated {
             break;
         }
+    }
+    if is_cancelled() {
+        truncated = true;
     }
 
     // 堆 → 降序列表

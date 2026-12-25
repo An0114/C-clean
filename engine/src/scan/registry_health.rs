@@ -200,9 +200,22 @@ pub struct RegistryBackupExport {
 
 /// 扫描开机启动项（HKLM 64 位 + HKLM 32 位 + HKCU）。
 pub fn scan_run_keys() -> Vec<RegistryHealthItem> {
+    scan_run_keys_with_cancel(|| false)
+}
+
+pub fn scan_run_keys_with_cancel<F>(mut is_cancelled: F) -> Vec<RegistryHealthItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
     for (root, subkey) in RUN_SUBKEYS {
+        if is_cancelled() {
+            break;
+        }
         for v in winreg::values(*root, subkey) {
+            if is_cancelled() {
+                break;
+            }
             // 默认值（空名）不是启动项
             if v.name.is_empty() {
                 continue;
@@ -331,9 +344,19 @@ pub fn classify_run_risk(name: &str, exe: Option<&str>, exists: bool) -> (String
 /// 直接复用 task-067 的 [`residual::scan_registry_uninstall`]，不重复读注册表。
 /// 判定逻辑与 task-067 的类型 A 一致（`InstallLocation` 有值且目录不存在）。
 pub fn scan_uninstall_residual() -> Vec<RegistryHealthItem> {
-    let entries = residual::scan_registry_uninstall();
+    scan_uninstall_residual_with_cancel(|| false)
+}
+
+pub fn scan_uninstall_residual_with_cancel<F>(mut is_cancelled: F) -> Vec<RegistryHealthItem>
+where
+    F: FnMut() -> bool,
+{
+    let entries = residual::scan_registry_uninstall_with_cancel(&mut is_cancelled);
     let mut out = Vec::new();
     for e in entries {
+        if is_cancelled() {
+            break;
+        }
         let Some(loc) = e.install_location else {
             continue;
         };
@@ -382,11 +405,24 @@ pub fn scan_uninstall_residual() -> Vec<RegistryHealthItem> {
 /// 这个目录普通用户只能读一部分（系统级任务需要管理员），所以列表会不全。
 /// 读不到的文件直接跳过，不报错——体检要的是「能看到多少说多少」。
 pub fn scan_scheduled_tasks(tasks_dir: &Path) -> Vec<RegistryHealthItem> {
+    scan_scheduled_tasks_with_cancel(tasks_dir, || false)
+}
+
+pub fn scan_scheduled_tasks_with_cancel<F>(
+    tasks_dir: &Path,
+    mut is_cancelled: F,
+) -> Vec<RegistryHealthItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
-    collect_task_files(tasks_dir, 0, &mut out);
+    collect_task_files(tasks_dir, 0, &mut out, &mut is_cancelled);
 
     let mut items: Vec<RegistryHealthItem> = Vec::new();
     for file in out {
+        if is_cancelled() {
+            break;
+        }
         let Ok(content) = std::fs::read_to_string(&file) else {
             continue;
         };
@@ -456,7 +492,10 @@ pub fn scan_scheduled_tasks(tasks_dir: &Path) -> Vec<RegistryHealthItem> {
 }
 
 /// 递归收集任务 XML 文件（任务按目录分层，深度通常 ≤ 3）。
-fn collect_task_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_task_files<F>(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, is_cancelled: &mut F)
+where
+    F: FnMut() -> bool,
+{
     // 深度上限防异常目录结构
     if depth > 4 {
         return;
@@ -465,12 +504,15 @@ fn collect_task_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        if is_cancelled() {
+            break;
+        }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            collect_task_files(&entry.path(), depth + 1, out);
+            collect_task_files(&entry.path(), depth + 1, out, is_cancelled);
         } else if ft.is_file() {
             // 只认 .xml（目录里还有别的杂物）
             let is_xml = entry
@@ -521,14 +563,21 @@ fn xml_unescape(s: &str) -> String {
 
 /// 跑一次完整体检。`tasks_dir` 由调用方给（安装态是 `%SystemRoot%\System32\Tasks`）。
 pub fn scan_all(tasks_dir: &Path) -> RegistryHealthReport {
+    scan_all_with_cancel(tasks_dir, || false)
+}
+
+pub fn scan_all_with_cancel<F>(tasks_dir: &Path, mut is_cancelled: F) -> RegistryHealthReport
+where
+    F: FnMut() -> bool,
+{
     let started = Instant::now();
-    let run_items = scan_run_keys();
-    let uninstall_items = scan_uninstall_residual();
+    let run_items = scan_run_keys_with_cancel(&mut is_cancelled);
+    let uninstall_items = scan_uninstall_residual_with_cancel(&mut is_cancelled);
 
     // 先探一次可读性：读不到就别假装「扫了但没结果」
     let task_scan_available = std::fs::read_dir(tasks_dir).is_ok();
-    let task_items = if task_scan_available {
-        scan_scheduled_tasks(tasks_dir)
+    let task_items = if task_scan_available && !is_cancelled() {
+        scan_scheduled_tasks_with_cancel(tasks_dir, &mut is_cancelled)
     } else {
         Vec::new()
     };

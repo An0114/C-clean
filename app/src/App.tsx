@@ -8,7 +8,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "./utils/invoke";
 import { t, useLang } from "./i18n";
 import BigFiles from "./pages/BigFiles";
-import Dashboard from "./pages/Dashboard";
+import Dashboard, { type FullScanResult } from "./pages/Dashboard";
 import History from "./pages/History";
 import RegistryHealth from "./pages/RegistryHealth";
 import PlanTemplates, { type PlanApplyPayload } from "./pages/PlanTemplates";
@@ -194,6 +194,7 @@ export default function App() {
   // 与 `scanSignal` 是同一套做法（本项目没有状态管理库）。
   const [itemsSelection, setItemsSelection] = useState<number[]>([]);
   const [planApply, setPlanApply] = useState<PlanApplyPayload | null>(null);
+  const [fullScanResult, setFullScanResult] = useState<FullScanResult | null>(null);
 
   // 三个回调必须是稳定引用：Items 的 effect 依赖它们，每次渲染新建函数会让
   // effect 反复执行（勾选上报 effect 会因此无限触发 setState）。
@@ -203,6 +204,11 @@ export default function App() {
     setPlanApply(payload);
     setTab("items");
   }, []);
+  const handleFullScanResult = useCallback((result: FullScanResult, navigate = false) => {
+    setFullScanResult(result);
+    if (navigate) setTab("items");
+  }, []);
+  const handleViewResults = useCallback(() => setTab("items"), []);
   const [dismissed, setDismissed] = useState(false);
   const [bannerPhase, setBannerPhase] = useState<
     "idle" | "downloading" | "installing" | "error"
@@ -576,9 +582,16 @@ export default function App() {
         </button>
       </div>
       <ErrorBoundary onReset={() => setTab("dashboard")}>
-        {tab === "dashboard" && <Dashboard scanSignal={scanSignal} />}
+        {tab === "dashboard" && (
+          <Dashboard
+            scanSignal={scanSignal}
+            onScanResult={handleFullScanResult}
+            onViewResults={handleViewResults}
+          />
+        )}
         {tab === "items" && (
           <Items
+            fullScanResult={fullScanResult}
             planApply={planApply}
             onPlanConsumed={handlePlanConsumed}
             onSelectionChange={handleSelectionChange}

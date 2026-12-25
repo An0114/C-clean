@@ -57,7 +57,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{scan_dir, ScanItem};
+use super::ScanItem;
 use crate::rules::models::CacheRules;
 use crate::scan::profiles::{chromium_profiles, firefox_profiles};
 
@@ -127,13 +127,38 @@ pub fn firefox_cache_dirs(local_app_data: &Path) -> Vec<PathBuf> {
 
 /// 扫描 `local_app_data` 下的全部浏览器缓存。
 pub fn scan_at(local_app_data: &Path) -> Vec<ScanItem> {
+    scan_at_with_cancel(local_app_data, || false)
+}
+
+pub fn scan_at_with_cancel<F>(local_app_data: &Path, mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let mut out = Vec::new();
 
     for (dir, category) in fixed_roots(local_app_data) {
-        out.extend(scan_dir(&dir, MODULE_CODE, category, RISK_L1));
+        if is_cancelled() {
+            break;
+        }
+        out.extend(super::scan_dir_with_cancel(
+            &dir,
+            MODULE_CODE,
+            category,
+            RISK_L1,
+            &mut is_cancelled,
+        ));
     }
     for dir in firefox_cache_dirs(local_app_data) {
-        out.extend(scan_dir(&dir, MODULE_CODE, CATEGORY_FIREFOX, RISK_L1));
+        if is_cancelled() {
+            break;
+        }
+        out.extend(super::scan_dir_with_cancel(
+            &dir,
+            MODULE_CODE,
+            CATEGORY_FIREFOX,
+            RISK_L1,
+            &mut is_cancelled,
+        ));
     }
 
     out
@@ -144,8 +169,18 @@ pub fn scan_at(local_app_data: &Path) -> Vec<ScanItem> {
 /// 环境变量缺失时返回空：宁可少扫一类，也不要扫错目录（猜一个路径出来扫，
 /// 可能扫到别的用户的数据）。
 pub fn scan() -> Vec<ScanItem> {
+    scan_with_cancel(|| false)
+}
+
+/// 同 [`scan`]，但在各缓存目录之间与遍历内部检查取消标志。
+pub fn scan_with_cancel<F>(mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     match std::env::var("LOCALAPPDATA") {
-        Ok(v) if !v.trim().is_empty() => scan_at(Path::new(v.trim())),
+        Ok(v) if !v.trim().is_empty() => {
+            scan_at_with_cancel(Path::new(v.trim()), &mut is_cancelled)
+        }
         _ => Vec::new(),
     }
 }
@@ -164,19 +199,30 @@ pub fn scan() -> Vec<ScanItem> {
 /// 必须走各自的枚举器。绕开 `roots_for_categories` 后 category 也能正确下穿到
 /// ScanItem，保证与 ps1 的类别键一致。
 pub fn scan_from_rules(rules: &CacheRules) -> Vec<ScanItem> {
+    scan_from_rules_with_cancel(rules, || false)
+}
+
+pub fn scan_from_rules_with_cancel<F>(rules: &CacheRules, mut is_cancelled: F) -> Vec<ScanItem>
+where
+    F: FnMut() -> bool,
+{
     let anchors = crate::rules::schema::roots_for_categories(rules, OWN_CATEGORIES);
     let mut out = Vec::new();
     for anchor in anchors {
+        if is_cancelled() {
+            break;
+        }
         let path = Path::new(&anchor.root);
         match anchor.category.as_str() {
             CATEGORY_EDGE | CATEGORY_CHROME => {
                 for profile in chromium_profiles(path) {
                     for cache in profile.cache_roots {
-                        out.extend(scan_dir(
+                        out.extend(super::scan_dir_with_cancel(
                             &cache,
                             MODULE_CODE,
                             &anchor.category,
                             anchor.risk_level,
+                            &mut is_cancelled,
                         ));
                     }
                 }
@@ -185,11 +231,12 @@ pub fn scan_from_rules(rules: &CacheRules) -> Vec<ScanItem> {
                 // profiles.ini 在 Firefox 安装根下，锚目录就是它的父目录。
                 for profile in firefox_profiles_from_root(path) {
                     for cache in profile.cache_roots {
-                        out.extend(scan_dir(
+                        out.extend(super::scan_dir_with_cancel(
                             &cache,
                             MODULE_CODE,
                             CATEGORY_FIREFOX,
                             anchor.risk_level,
+                            &mut is_cancelled,
                         ));
                     }
                 }
