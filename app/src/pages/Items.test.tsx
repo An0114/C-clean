@@ -8,7 +8,7 @@
 //   C11    重试后绿条 + 受保护进程提示；
 //   C12    三态互斥（预览中重试按钮禁用）。
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor, fireEvent, cleanup, act } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, cleanup, act, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import Items from "./Items";
 import type { FullScanResult } from "./Dashboard";
@@ -67,6 +67,16 @@ const DRY_OK = ok({
   dryRunToken: "tok-default",
 });
 
+/** issue #59：无占用预检默认响应（老用例不受影响）。 */
+const EMPTY_PREFLIGHT = ok({
+  totalItems: 0,
+  occupiedItems: [],
+  occupiedItemIds: [],
+  remainingItemIds: [],
+  allOccupied: false,
+  refusedProcesses: [],
+});
+
 /** cleanup_retry_locked：关掉 notepad、删除成功，另有 explorer 被护栏拒绝。 */
 const RETRY_RESP = {
   shutdown: {
@@ -117,6 +127,7 @@ function mockInvoke(overrides: Record<string, () => Promise<unknown>> = {}) {
   mockedInvoke.mockImplementation(((cmd: string) => {
     if (overrides[cmd]) return overrides[cmd]();
     if (cmd === "cleanup_list_pending") return Promise.resolve(pageOf(ROWS, ROWS.length));
+    if (cmd === "cleanup_preflight") return Promise.resolve(EMPTY_PREFLIGHT);
     if (cmd === "cleanup_dry_run") return Promise.resolve(DRY_OK);
     if (cmd === "cleanup_execute") return Promise.resolve(ok(SUMMARY_FAILED));
     if (cmd === "cleanup_retry_locked") return Promise.resolve(ok(RETRY_RESP));
@@ -1313,5 +1324,363 @@ describe("一键全量扫描结果摘要（issue #55）", () => {
     expect(banner.textContent).toContain("扫描已取消，已扫描结果已保留");
     expect(banner.textContent).toContain("已入库清理项（应用缓存 / 系统临时与日志等）：12 项");
     expect(banner.textContent?.match(/未扫描（已取消或超出预算）/g)).toHaveLength(3);
+  });
+});
+
+// ===== issue #59：扫描占用标记 + 清理前预检三选一 =====
+
+describe("issue #59：扫描占用标记与清理前预检", () => {
+  const NOTEPAD = { pid: 5678, appName: "notepad.exe", serviceName: null };
+  const EXPLORER = { pid: 4321, appName: "explorer.exe", serviceName: null };
+
+  const OCCUPIED_ROW = {
+    id: 121,
+    path: "C:\\Temp\\busy.log",
+    sizeBytes: 512,
+    moduleCode: "temp",
+    sessionId: 1,
+    riskLevel: "L1",
+    category: "temp_log",
+    impactNote: null,
+    rebuildNote: null,
+    occupiedBy: [NOTEPAD],
+  };
+
+  const FREE_ROW = {
+    id: 122,
+    path: "C:\\Temp\\free.log",
+    sizeBytes: 256,
+    moduleCode: "temp",
+    sessionId: 1,
+    riskLevel: "L1",
+    category: "temp_log",
+    impactNote: null,
+    rebuildNote: null,
+  };
+
+  const preflightOneOccupied = () =>
+    ok({
+      totalItems: 2,
+      occupiedItems: [
+        { itemId: 121, path: OCCUPIED_ROW.path, processes: [NOTEPAD], refused: [] },
+      ],
+      occupiedItemIds: [121],
+      remainingItemIds: [122],
+      allOccupied: false,
+      refusedProcesses: [],
+    });
+
+  const rowBox = (path: string) =>
+    screen.getByLabelText(`选择 ${path}`) as HTMLInputElement;
+
+  const renderTwoRows = async (overrides: Record<string, () => Promise<unknown>> = {}) => {
+    mockInvoke({
+      cleanup_list_pending: () => Promise.resolve(pageOf([OCCUPIED_ROW, FREE_ROW], 2)),
+      cleanup_preflight: () => Promise.resolve(preflightOneOccupied()),
+      ...overrides,
+    });
+    render(<Items />);
+    await waitFor(() => expect(screen.getByText(/busy\.log/)).toBeInTheDocument());
+  };
+
+  it("表格对扫描阶段标记的占用项展示「占用中」与占用进程", async () => {
+    await renderTwoRows();
+    expect(screen.getByText("占用中")).toBeInTheDocument();
+    const occupiedRow = screen.getByText(/busy\.log/).closest("tr")!;
+    expect(occupiedRow.textContent).toContain("notepad.exe (PID 5678)");
+    expect(occupiedRow.textContent).toContain("占用中");
+    const freeRow = screen.getByText(/free\.log/).closest("tr")!;
+    expect(freeRow.textContent).toContain("—");
+    expect(freeRow.textContent).not.toContain("占用中");
+  });
+
+  it("清理前预检列出被占用项、占用进程与三个选项；取消不关闭不删除", async () => {
+    await renderTwoRows();
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(screen.getByText("清理已选"));
+
+    const panel = await screen.findByTestId("cleanup-preflight");
+    expect(panel.textContent).toContain("清理前预检：1 项被占用（共 2 项）");
+    expect(panel.textContent).toContain(OCCUPIED_ROW.path);
+    expect(panel.textContent).toContain("notepad.exe (PID 5678)");
+    expect(within(panel).getByText("关闭占用进程并继续")).toBeInTheDocument();
+    expect(within(panel).getByText(/跳过被占用项/)).toBeInTheDocument();
+    expect(within(panel).getByText("取消")).toBeInTheDocument();
+
+    fireEvent.click(within(panel).getByText("取消"));
+    await waitFor(() => expect(screen.queryByTestId("cleanup-preflight")).toBeNull());
+    expect(
+      mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_close_locking_processes"),
+    ).toBe(false);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_dry_run")).toBe(false);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
+  });
+
+  it("跳过被占用项只清理剩余子集，并强制重新 DryRun 绑定新 token", async () => {
+    let dryCount = 0;
+    await renderTwoRows({
+      cleanup_dry_run: () => {
+        dryCount += 1;
+        return Promise.resolve(
+          ok({
+            totalItems: dryCount === 1 ? 2 : 1,
+            totalBytes: dryCount === 1 ? 768 : 256,
+            breakdown: [{ moduleCode: "temp", category: "temp_log", bytes: 256 }],
+            blockedByL3: [],
+            dryRunToken: dryCount === 1 ? "tok-all" : "tok-remaining",
+          }),
+        );
+      },
+      cleanup_execute: () =>
+        Promise.resolve(
+          ok({
+            results: [
+              {
+                itemId: 122,
+                path: FREE_ROW.path,
+                deleted: true,
+                alreadyGone: false,
+                bytesFreed: 256,
+                error: null,
+                lockingProcesses: [],
+              },
+            ],
+            deletedCount: 1,
+            failedCount: 0,
+            alreadyGoneCount: 0,
+            bytesFreedTotal: 256,
+          }),
+        ),
+    });
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(rowBox(FREE_ROW.path));
+    // 先手动预演缓存旧集合凭证 tok-all；跳过占用项后不得复用旧 token。
+    fireEvent.click(screen.getByText("预览可清理项"));
+    await waitFor(() => expect(screen.getByText(/涉及 1 个模块/)).toBeInTheDocument());
+
+    clickCleanupConfirming();
+    const panel = await screen.findByTestId("cleanup-preflight");
+    fireEvent.click(within(panel).getByText(/跳过被占用项/));
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(true),
+    );
+    const dryCalls = mockedInvoke.mock.calls.filter(([cmd]) => cmd === "cleanup_dry_run");
+    expect(dryCalls).toHaveLength(2);
+    expect(dryCalls[1][1]).toEqual({ itemIds: [122] });
+    const execCall = mockedInvoke.mock.calls.find(([cmd]) => cmd === "cleanup_execute");
+    expect(execCall?.[1]).toEqual({ itemIds: [122], dryRunToken: "tok-remaining" });
+    expect(
+      mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_close_locking_processes"),
+    ).toBe(false);
+  });
+
+  it("全部被占用时选择跳过会明确提示并停止，不调用 DryRun/执行", async () => {
+    await renderTwoRows({
+      cleanup_preflight: () =>
+        Promise.resolve(
+          ok({
+            totalItems: 2,
+            occupiedItems: [
+              { itemId: 121, path: OCCUPIED_ROW.path, processes: [NOTEPAD], refused: [] },
+              { itemId: 122, path: FREE_ROW.path, processes: [NOTEPAD], refused: [] },
+            ],
+            occupiedItemIds: [121, 122],
+            remainingItemIds: [],
+            allOccupied: true,
+            refusedProcesses: [],
+          }),
+        ),
+    });
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(rowBox(FREE_ROW.path));
+    fireEvent.click(screen.getByText("清理已选"));
+
+    const panel = await screen.findByTestId("cleanup-preflight");
+    expect(panel.textContent).toContain("全部被占用");
+    fireEvent.click(within(panel).getByText("跳过被占用项"));
+    await waitFor(() =>
+      expect(screen.getByText(/本次所选条目全部被占用，已停止清理/)).toBeInTheDocument(),
+    );
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_dry_run")).toBe(false);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
+    expect(
+      mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_close_locking_processes"),
+    ).toBe(false);
+  });
+
+  it("关闭占用进程：取消确认不调命令；确认后显示进度并重新 DryRun 用新 token 清理", async () => {
+    let emit: ((e: { payload: { elapsedSecs: number } }) => void) | null = null;
+    mockedListen.mockImplementation((async (_evt: string, cb: never) => {
+      emit = cb;
+      return () => {};
+    }) as never);
+    let resolveClose: ((value: unknown) => void) | undefined;
+    await renderTwoRows({
+      cleanup_close_locking_processes: () =>
+        new Promise((resolve) => {
+          resolveClose = resolve;
+        }),
+      cleanup_dry_run: () =>
+        Promise.resolve(
+          ok({
+            totalItems: 2,
+            totalBytes: 768,
+            breakdown: [{ moduleCode: "temp", category: "temp_log", bytes: 768 }],
+            blockedByL3: [],
+            dryRunToken: "tok-after-close",
+          }),
+        ),
+      cleanup_execute: () =>
+        Promise.resolve(
+          ok({
+            results: [],
+            deletedCount: 2,
+            failedCount: 0,
+            alreadyGoneCount: 0,
+            bytesFreedTotal: 768,
+          }),
+        ),
+    });
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(rowBox(FREE_ROW.path));
+    fireEvent.click(screen.getByText("清理已选"));
+    const panel = await screen.findByTestId("cleanup-preflight");
+
+    // 1) 关闭确认框取消：不调关闭命令，预检面板仍在
+    const confirmMock = vi.mocked(window.confirm);
+    confirmMock.mockReturnValue(false);
+    fireEvent.click(within(panel).getByText("关闭占用进程并继续"));
+    await waitFor(() =>
+      expect(
+        mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_close_locking_processes"),
+      ).toBe(false),
+    );
+    expect(screen.getByTestId("cleanup-preflight")).toBeInTheDocument();
+
+    // 2) 再次确认并放行：确认文案含进程清单与数据丢失提示
+    confirmMock.mockClear();
+    confirmMock.mockReturnValue(true);
+    fireEvent.click(within(panel).getByText("关闭占用进程并继续"));
+    const closeConfirm = confirmMock.mock.calls.find(([t]) => String(t).includes("即将请求关闭"));
+    expect(String(closeConfirm?.[0])).toContain("notepad.exe (PID 5678)");
+    expect(String(closeConfirm?.[0])).toContain("未保存的数据可能丢失");
+
+    await waitFor(() =>
+      expect(
+        mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_close_locking_processes"),
+      ).toBe(true),
+    );
+    const closeCall = mockedInvoke.mock.calls.find(
+      ([cmd]) => cmd === "cleanup_close_locking_processes",
+    );
+    expect(closeCall?.[1]).toEqual({ itemIds: [121] });
+
+    // 3) 关闭期间进度条复用 shutdown://progress
+    await waitFor(() => expect(emit).not.toBeNull());
+    act(() => emit!({ payload: { elapsedSecs: 5 } }));
+    expect(
+      await screen.findByText(/正在关闭进程… 已等 5s（最多 30s）/),
+    ).toBeInTheDocument();
+
+    // 4) 关闭成功后必须重新 DryRun（全量集合）并用新 token 执行
+    act(() => {
+      resolveClose?.(ok({ closed: [NOTEPAD], refused: [], failedPaths: [] }));
+    });
+    await waitFor(() =>
+      expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(true),
+    );
+    const dryCall = mockedInvoke.mock.calls.find(([cmd]) => cmd === "cleanup_dry_run");
+    expect(dryCall?.[1]).toEqual({ itemIds: [121, 122] });
+    const execCall = mockedInvoke.mock.calls.find(([cmd]) => cmd === "cleanup_execute");
+    expect(execCall?.[1]).toEqual({
+      itemIds: [121, 122],
+      dryRunToken: "tok-after-close",
+    });
+  });
+
+  it("预检发现受保护进程时清晰展示拒绝原因并禁用关闭，不触发关闭/删除", async () => {
+    await renderTwoRows({
+      cleanup_preflight: () =>
+        Promise.resolve(
+          ok({
+            totalItems: 2,
+            occupiedItems: [
+              {
+                itemId: 121,
+                path: OCCUPIED_ROW.path,
+                processes: [EXPLORER],
+                refused: [{ pid: 4321, appName: "explorer.exe", reason: "protected process" }],
+              },
+            ],
+            occupiedItemIds: [121],
+            remainingItemIds: [122],
+            allOccupied: false,
+            refusedProcesses: [
+              { pid: 4321, appName: "explorer.exe", reason: "protected process" },
+            ],
+          }),
+        ),
+    });
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(screen.getByText("清理已选"));
+    const panel = await screen.findByTestId("cleanup-preflight");
+    const refusedBox = within(panel).getByTestId("preflight-refused");
+    expect(refusedBox.textContent).toContain("explorer.exe (PID 4321)");
+    expect(refusedBox.textContent).toContain("protected process");
+    const closeBtn = within(panel).getByText("关闭占用进程并继续") as HTMLButtonElement;
+    expect(closeBtn.disabled).toBe(true);
+    expect(
+      mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_close_locking_processes"),
+    ).toBe(false);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
+  });
+
+  it("关闭命令返回护栏拒绝时展示拒绝原因且绝不执行清理", async () => {
+    await renderTwoRows({
+      cleanup_close_locking_processes: () =>
+        Promise.resolve(
+          ok({
+            closed: [],
+            refused: [{ pid: 4321, appName: "explorer.exe", reason: "protected process" }],
+            failedPaths: [],
+          }),
+        ),
+    });
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(rowBox(FREE_ROW.path));
+    fireEvent.click(screen.getByText("清理已选"));
+    const panel = await screen.findByTestId("cleanup-preflight");
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(within(panel).getByText("关闭占用进程并继续"));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/关闭占用进程未完成：因存在受保护或未知进程/),
+      ).toBeInTheDocument(),
+    );
+    expect(document.body.textContent).toContain("explorer.exe（protected process）");
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_dry_run")).toBe(false);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
+  });
+
+  it("关闭命令返回失败路径时不继续清理并展示失败路径", async () => {
+    await renderTwoRows({
+      cleanup_close_locking_processes: () =>
+        Promise.resolve(ok({ closed: [], refused: [], failedPaths: [OCCUPIED_ROW.path] })),
+    });
+    fireEvent.click(rowBox(OCCUPIED_ROW.path));
+    fireEvent.click(screen.getByText("清理已选"));
+    const panel = await screen.findByTestId("cleanup-preflight");
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(within(panel).getByText("关闭占用进程并继续"));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/关闭占用进程未完成：部分路径关闭占用进程失败/),
+      ).toBeInTheDocument(),
+    );
+    expect(document.body.textContent).toContain(OCCUPIED_ROW.path);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_dry_run")).toBe(false);
+    expect(mockedInvoke.mock.calls.some(([cmd]) => cmd === "cleanup_execute")).toBe(false);
   });
 });

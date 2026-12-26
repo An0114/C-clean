@@ -144,3 +144,66 @@ fn list_paging_does_not_skip_equal_sizes() {
     seen.dedup();
     assert_eq!(seen.len(), 6, "翻页出现重复或漏行：{seen:?}");
 }
+
+/// issue #59：PendingItem 透传 `occupied_by`，JSON 契约使用 camelCase `occupiedBy`；
+/// 空值或损坏 JSON 静默降级为空数组，不拖垮整个列表。
+#[test]
+fn pending_items_expose_occupied_by_and_degrade_corrupt_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(dir.path()).unwrap();
+    ensure_session(&conn, 1);
+    conn.execute(
+        "INSERT INTO cleanup_item (session_id, module_code, category, path, size_bytes,
+             risk_level, description, occupied_by)
+         VALUES (1, 'temp', 'user_temp', 'C:/Temp/locked.tmp', 300, 'L1', '', ?1)",
+        rusqlite::params![r#"[{"pid":1234,"appName":"notepad.exe","serviceName":"Spooler"}]"#],
+    )
+    .unwrap();
+    insert_item(&conn, 1, 200, "C:/Temp/free.tmp", "temp");
+    conn.execute(
+        "INSERT INTO cleanup_item (session_id, module_code, category, path, size_bytes,
+             risk_level, description, occupied_by)
+         VALUES (1, 'temp', 'user_temp', 'C:/Temp/corrupt.tmp', 100, 'L1', '', '[bad')",
+        [],
+    )
+    .unwrap();
+
+    let page = list_pending_page(&conn, None, 1, 100).unwrap();
+    let locked = page
+        .items
+        .iter()
+        .find(|i| i.path == "C:/Temp/locked.tmp")
+        .unwrap();
+    assert_eq!(locked.occupied_by.len(), 1);
+    assert_eq!(locked.occupied_by[0].pid, 1234);
+    assert_eq!(locked.occupied_by[0].app_name, "notepad.exe");
+    assert_eq!(
+        locked.occupied_by[0].service_name.as_deref(),
+        Some("Spooler")
+    );
+
+    let free = page
+        .items
+        .iter()
+        .find(|i| i.path == "C:/Temp/free.tmp")
+        .unwrap();
+    assert!(free.occupied_by.is_empty(), "未占用项应返回空数组");
+
+    let corrupt = page
+        .items
+        .iter()
+        .find(|i| i.path == "C:/Temp/corrupt.tmp")
+        .unwrap();
+    assert!(corrupt.occupied_by.is_empty(), "损坏 JSON 应静默降级");
+
+    let value = serde_json::to_value(&page).unwrap();
+    let locked_json = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"] == "C:/Temp/locked.tmp")
+        .unwrap();
+    assert_eq!(locked_json["occupiedBy"][0]["pid"], 1234);
+    assert_eq!(locked_json["occupiedBy"][0]["appName"], "notepad.exe");
+    assert_eq!(locked_json["occupiedBy"][0]["serviceName"], "Spooler");
+}

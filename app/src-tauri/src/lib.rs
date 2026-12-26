@@ -156,6 +156,9 @@ pub fn run() {
             commands::scan_cancel,
             commands::cleanup_dry_run,
             commands::cleanup_execute,
+            // issue #59：清理前占用预检与关闭占用进程（只关进程，删除仍走 DryRun 门禁）
+            commands::cleanup_preflight,
+            commands::cleanup_close_locking_processes,
             commands::cleanup_retry_locked,
             commands::safe_box_restore,
             commands::safe_box_list,

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::Connection;
 
+use crate::execute::locking::{serialize_occupied_by, LockingProbeCallback, LockingProcess};
 use crate::ipc::progress::{ProgressEmitter, ScanProgress};
 use crate::scan::parser::{parse_line, NdjsonEvent};
 
@@ -81,6 +82,8 @@ pub struct ScanRunner<'conn, 'emitter> {
     /// 本脚本分到的百分比区间 `[from, to]`（task-052 G1）。
     /// 默认 `(0, 0)`：保持「不经编排器直接跑单脚本」时 percent 恒 0 的旧行为。
     percent_span: (u8, u8),
+    /// issue #59：扫描阶段占用探测（不配置 = 不做占用标记）。
+    locking_probe: Option<LockingProbeCallback>,
 }
 
 impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
@@ -96,6 +99,7 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
             emitter,
             scanned_count: AtomicI64::new(0),
             percent_span: (0, 0),
+            locking_probe: None,
         }
     }
 
@@ -105,6 +109,20 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
     pub fn with_percent_span(mut self, from: u8, to: u8) -> Self {
         self.percent_span = (from, to);
         self
+    }
+
+    /// issue #59：注入占用探测回调。探测失败/预算耗尽返回 `None` 时静默不标记。
+    pub fn with_locking_probe(mut self, probe: LockingProbeCallback) -> Self {
+        self.locking_probe = Some(probe);
+        self
+    }
+
+    /// 对一条扫描结果做占用探测；任何降级都返回空表，不影响扫描入库。
+    fn detect_occupied(&self, path: &str, size_bytes: i64) -> Vec<LockingProcess> {
+        self.locking_probe
+            .as_ref()
+            .and_then(|probe| probe(path, size_bytes, false))
+            .unwrap_or_default()
     }
 
     /// 跑一个 ps1 脚本，逐行消费 stdout。
@@ -146,6 +164,8 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
                     size_bytes,
                     risk_level,
                 }) => {
+                    let occupied = self.detect_occupied(&path, size_bytes);
+                    let occupied_json = serialize_occupied_by(&occupied);
                     if let Err(e) = self.insert_item(
                         &module_code,
                         &category,
@@ -155,6 +175,7 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
                         None,
                         None,
                         None,
+                        occupied_json.as_deref(),
                     ) {
                         // DB 错视为致命：不继续往表里灌半份数据。
                         return Err(RunError::Db(e));
@@ -227,6 +248,8 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
         let mut total_bytes: i64 = 0;
 
         for it in items {
+            let occupied = self.detect_occupied(&it.path, it.size_bytes);
+            let occupied_json = serialize_occupied_by(&occupied);
             self.insert_item(
                 &it.module_code,
                 &it.category,
@@ -236,6 +259,7 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
                 it.username.as_deref(),
                 it.impact_note.as_deref(),
                 it.rebuild_note.as_deref(),
+                occupied_json.as_deref(),
             )?;
             items_inserted += 1;
             // 饱和加法：文件大小之和理论上不会溢出，但扫描结果来自外部文件系统，
@@ -282,6 +306,7 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
         username: Option<&str>,
         impact_note: Option<&str>,
         rebuild_note: Option<&str>,
+        occupied_by: Option<&str>,
     ) -> Result<(), rusqlite::Error> {
         let risk_text = match risk_level {
             0 => "L0",
@@ -298,8 +323,8 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
         let extra =
             username.map(|u| format!(r#"{{"username":{u_json}}}"#, u_json = Self::json_escape(u)));
         self.conn.execute(
-            "INSERT INTO cleanup_item (session_id, module_code, category, path, size_bytes, risk_level, description, extra, impact_note, rebuild_note)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9)",
+            "INSERT INTO cleanup_item (session_id, module_code, category, path, size_bytes, risk_level, description, extra, impact_note, rebuild_note, occupied_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 self.session_id,
                 module_code,
@@ -309,7 +334,8 @@ impl<'conn, 'emitter> ScanRunner<'conn, 'emitter> {
                 risk_text,
                 extra,
                 impact_note,
-                rebuild_note
+                rebuild_note,
+                occupied_by
             ],
         )?;
         Ok(())

@@ -14,6 +14,8 @@
 
 use rusqlite::params;
 
+use crate::execute::locking::{parse_occupied_by, LockingProcess};
+
 /// 一条待清理条目（前端 Items 表格行）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +39,9 @@ pub struct PendingItem {
     /// 前端退回通用的 L1/L2/L3 文案。
     pub impact_note: Option<String>,
     pub rebuild_note: Option<String>,
+    /// issue #59：扫描阶段识别到的占用进程（pid / appName / serviceName）。
+    /// 未占用时为空数组；`occupied_by` 列损坏或为空时静默降级为空数组。
+    pub occupied_by: Vec<LockingProcess>,
 }
 
 /// 分页响应（task-052 G2，对齐 task-045 的 `SafeBoxPage` 模式）。
@@ -132,7 +137,7 @@ fn list_pending_filtered(
         .map_err(|e| format!("list_pending count: {e}"))?;
 
     let sql = "SELECT id, path, size_bytes, module_code, session_id, risk_level, \
-                      category, impact_note, rebuild_note \
+                      category, impact_note, rebuild_note, occupied_by \
                FROM cleanup_item \
                WHERE (?1 IS NULL OR session_id = ?1) \
                  AND (?2 IS NULL OR drive_letter = ?2) \
@@ -146,6 +151,7 @@ fn list_pending_filtered(
         .query_map(
             params![session_id, drive, i64::from(page_size), offset],
             |r| {
+                let occupied_raw: Option<String> = r.get(9)?;
                 Ok(PendingItem {
                     id: r.get(0)?,
                     path: r.get(1)?,
@@ -156,6 +162,7 @@ fn list_pending_filtered(
                     category: r.get(6)?,
                     impact_note: r.get(7)?,
                     rebuild_note: r.get(8)?,
+                    occupied_by: parse_occupied_by(occupied_raw.as_deref()),
                 })
             },
         )

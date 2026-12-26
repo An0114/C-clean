@@ -13,6 +13,9 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use crate::execute::locking::{
+    budgeted_locking_probe, default_scan_locking_probe, LockingProbeBudget, LockingProbeCallback,
+};
 use crate::ipc::progress::{ProgressEmitter, ScanProgress};
 use crate::rules::models::CacheRules;
 use crate::scan::drive_enum::drive_letter_of_path;
@@ -216,6 +219,10 @@ pub struct ScanOrchestrator<'conn, 'emitter> {
     /// 主路径（App/CLI 加载成功）一定走这里，实现「同一规则只在 JSON 维护一份」。
     system_rules: Option<CacheRules>,
     supplemental_scans: bool,
+    /// issue #59：占用探测回调；`None` 时使用带预算的默认实现。
+    locking_probe: Option<LockingProbeCallback>,
+    /// issue #59：所有占用探测共享的数量/时间预算。
+    locking_probe_budget: LockingProbeBudget,
 }
 
 impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
@@ -234,6 +241,8 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             builtin_prefixes: Vec::new(),
             system_rules: None,
             supplemental_scans: false,
+            locking_probe: None,
+            locking_probe_budget: LockingProbeBudget::default(),
         }
     }
 
@@ -275,6 +284,38 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     pub fn with_cancel(mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    /// issue #59：注入占用探测（测试用确定性回调；生产默认用带预算的 RM 探测）。
+    pub fn with_locking_probe(mut self, probe: LockingProbeCallback) -> Self {
+        self.locking_probe = Some(probe);
+        self
+    }
+
+    /// issue #59：调整占用探测预算（数量 / 总耗时），用于测试预算耗尽降级。
+    pub fn with_locking_probe_budget(mut self, budget: LockingProbeBudget) -> Self {
+        self.locking_probe_budget = budget;
+        self
+    }
+
+    /// 一次 `run_all` 使用的探测回调：默认探测 + 统一预算包装。
+    fn resolved_locking_probe(&self) -> LockingProbeCallback {
+        let base = self
+            .locking_probe
+            .clone()
+            .unwrap_or_else(default_scan_locking_probe);
+        budgeted_locking_probe(base, self.locking_probe_budget)
+    }
+
+    fn make_runner(
+        &self,
+        from: u8,
+        to: u8,
+        locking_probe: &LockingProbeCallback,
+    ) -> ScanRunner<'conn, 'emitter> {
+        ScanRunner::new(self.session_id, self.conn, self.emitter)
+            .with_percent_span(from, to)
+            .with_locking_probe(locking_probe.clone())
     }
 
     /// 是否已被请求取消。
@@ -323,6 +364,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// 留出空洞。
     pub fn run_all(&self, scripts_dir: &Path) -> Result<OrchestratorSummary, OrchestratorError> {
         let mut summary = OrchestratorSummary::default();
+        let locking_probe = self.resolved_locking_probe();
 
         // 先决定跑哪些模块（task-077 盘选择），再按计划切进度槽位。
         let mut plan: Vec<&str> = Vec::new();
@@ -357,7 +399,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             // task-077：条目级过滤——只保留落在选中盘上的条目。
             let items = self.rust_module_items(name);
             let items = self.filter_by_selected_drives(name, items);
-            self.run_rust_module(name, items, from, to, &mut summary);
+            self.run_rust_module(name, items, from, to, &mut summary, &locking_probe);
             if self.is_cancelled() {
                 summary.cancelled = true;
                 break;
@@ -367,7 +409,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // task-078：用户自定义规则（DB 驱动，不是 ps1 模块，也不是 Rust 内置模块）。
         // 必须在「全失败」判定**之前**跑：只有用户规则有产出时，整体也算成功。
         if !self.is_cancelled() {
-            self.run_user_rules(&mut summary);
+            self.run_user_rules(&mut summary, &locking_probe);
         } else {
             summary.cancelled = true;
         }
@@ -382,7 +424,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // 由 Tauri 应用层在 setup 里置 `CCLEAN_SOFTWARE_AWARE=1` 启用
         // （后台自动扫描是同一进程，天然一起生效）。
         if !self.is_cancelled() && software_awareness_enabled() {
-            self.run_software_cache(scripts_dir, &mut summary);
+            self.run_software_cache(scripts_dir, &mut summary, &locking_probe);
         } else if self.is_cancelled() {
             summary.cancelled = true;
         }
@@ -391,7 +433,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // software_cache 不算脚本）。开关默认关闭（fail-closed）——删错要重下几百 MB
         // 依赖，绝不默认纳入扫描。
         if !self.is_cancelled() && crate::prefs::get_dev_cache_gradle_maven(self.conn) {
-            self.run_gradle_maven_cache(&mut summary);
+            self.run_gradle_maven_cache(&mut summary, &locking_probe);
         } else if self.is_cancelled() {
             summary.cancelled = true;
         }
@@ -404,7 +446,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         // （其他用户默认被 Windows DACL 挡在 AppData 之外），权限不足的那部分
         // 在枚举阶段就跳过并记了日志。
         if !self.is_cancelled() {
-            self.run_multi_user_cache(&mut summary);
+            self.run_multi_user_cache(&mut summary, &locking_probe);
         } else {
             summary.cancelled = true;
         }
@@ -519,7 +561,12 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     ///
     /// 与 `run_user_rules` 同理：它是数据驱动追加步骤，不在 [`SCRIPTS`] 里，
     /// 因此不占进度槽位，也不会让 `module_runs` 多一个特例。
-    fn run_software_cache(&self, scripts_dir: &Path, summary: &mut OrchestratorSummary) {
+    fn run_software_cache(
+        &self,
+        scripts_dir: &Path,
+        summary: &mut OrchestratorSummary,
+        locking_probe: &LockingProbeCallback,
+    ) {
         let rules = load_software_rules(scripts_dir);
         let inventory = crate::scan::software_enum::enumerate_installed();
         let cancel = self.cancel.clone();
@@ -552,8 +599,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         }
 
         let (from, to) = self.addon_span();
-        let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
+        let runner = self.make_runner(from, to, locking_probe);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -587,7 +633,11 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// - **没有启用规则**：直接返回，连 `scripts_succeeded` 都不加（否则汇总里
     ///   会凭空多一个从未运行的模块名）；
     /// - **有规则但 0 条命中**：算成功（与内置模块「扫到 0 项也算成功」一致）。
-    fn run_user_rules(&self, summary: &mut OrchestratorSummary) {
+    fn run_user_rules(
+        &self,
+        summary: &mut OrchestratorSummary,
+        locking_probe: &LockingProbeCallback,
+    ) {
         let rules = match crate::ipc::commands::user_rules::list_enabled(self.conn) {
             Ok(r) => r,
             Err(e) => {
@@ -630,8 +680,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
 
         // 进度：用户规则是追加步骤，使用 addon_span（随是否启用全量只读维度调整）。
         let (from, to) = self.addon_span();
-        let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
+        let runner = self.make_runner(from, to, locking_probe);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -656,7 +705,11 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// 它是数据驱动 / 独立开关的追加步骤，不在 [`SCRIPTS`] 循环里，因此不占进度
     /// 槽位、不 push 到 `scripts_succeeded` / `scripts_failed`——这样附加能力失败时
     /// 不会让「5 个模块」的全失败判定被多一个来源误伤。只累加数量并记日志。
-    fn run_gradle_maven_cache(&self, summary: &mut OrchestratorSummary) {
+    fn run_gradle_maven_cache(
+        &self,
+        summary: &mut OrchestratorSummary,
+        locking_probe: &LockingProbeCallback,
+    ) {
         let cancel = self.cancel.clone();
         let items = crate::scan::modules::dev_cache::scan_gradle_maven_with_cancel(|| {
             cancel_requested(&cancel)
@@ -679,8 +732,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         }
 
         let (from, to) = self.addon_span();
-        let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
+        let runner = self.make_runner(from, to, locking_probe);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -712,7 +764,11 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
     /// 宽松、风险最低的一类，跨用户时即使能读，也只碰它——不读其他用户的私有
     /// 浏览器 Profile / AppData 深层，那是任务书明确禁止的「私有 AppData」。
     /// 产出的条目统一带 `username`，落进 `cleanup_item.extra` 供前端分组展示。
-    fn run_multi_user_cache(&self, summary: &mut OrchestratorSummary) {
+    fn run_multi_user_cache(
+        &self,
+        summary: &mut OrchestratorSummary,
+        locking_probe: &LockingProbeCallback,
+    ) {
         let profiles = enumerate_user_profiles();
         if profiles.is_empty() {
             return;
@@ -765,8 +821,7 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
             return;
         }
         let (from, to) = self.addon_span();
-        let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
+        let runner = self.make_runner(from, to, locking_probe);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -1027,9 +1082,9 @@ impl<'conn, 'emitter> ScanOrchestrator<'conn, 'emitter> {
         from: u8,
         to: u8,
         summary: &mut OrchestratorSummary,
+        locking_probe: &LockingProbeCallback,
     ) {
-        let runner =
-            ScanRunner::new(self.session_id, self.conn, self.emitter).with_percent_span(from, to);
+        let runner = self.make_runner(from, to, locking_probe);
         match runner.insert_batch(&items) {
             Ok(s) => {
                 summary.total_items += s.items_inserted;
@@ -1609,5 +1664,122 @@ mod tests {
         assert_eq!(json["status"], "finished");
         assert_eq!(json["summary"]["totalItems"], 2);
         assert!(json["error"].is_null());
+    }
+
+    // ===== issue #59：扫描阶段占用标记、预算与静默降级 =====
+
+    /// 造一个只含一条启用用户规则的内存库，规则指向临时目录里的 N 个 .tmp。
+    fn setup_orchestrator_rule(file_count: usize) -> (tempfile::TempDir, Connection) {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO scan_session (id, started_at, status, scope) VALUES (1, 1000, 'running', 'full')",
+            [],
+        )
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        for i in 0..file_count {
+            std::fs::write(
+                cache.path().join(format!("f{i}.tmp")),
+                vec![b'x'; (i + 1) * 8],
+            )
+            .unwrap();
+        }
+        let pattern = format!("{}\\*.tmp", cache.path().to_string_lossy());
+        crate::ipc::commands::user_rules::add(&conn, "issue59", &pattern, "L1").unwrap();
+        (cache, conn)
+    }
+
+    #[test]
+    fn scan_marks_occupied_items_and_degrades_when_probe_returns_none() {
+        let (_cache, conn) = setup_orchestrator_rule(2);
+        let emitter = crate::ipc::progress::NoopEmitter;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_inner = calls.clone();
+        let probe: LockingProbeCallback = Arc::new(move |path, _size, _prefer| {
+            calls_inner.fetch_add(1, Ordering::Relaxed);
+            if path.ends_with("f0.tmp") {
+                Some(vec![crate::execute::locking::LockingProcess {
+                    pid: 123,
+                    app_name: "notepad.exe".to_string(),
+                    service_name: None,
+                }])
+            } else {
+                // 模拟查询失败 / 预算耗尽 / 非 Windows 的静默降级。
+                None
+            }
+        });
+        let orch = ScanOrchestrator::new(1, &conn, &emitter)
+            .with_locking_probe(probe)
+            .with_locking_probe_budget(LockingProbeBudget {
+                max_items: 100,
+                max_duration: std::time::Duration::from_secs(60),
+            });
+
+        let mut summary = OrchestratorSummary::default();
+        let resolved = orch.resolved_locking_probe();
+        orch.run_user_rules(&mut summary, &resolved);
+
+        assert_eq!(summary.total_items, 2, "探测降级不得影响扫描入库");
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "每个条目都应尝试探测");
+
+        let rows: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT path, occupied_by FROM cleanup_item
+                 WHERE module_code = 'user_rules' ORDER BY path",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let occupied = rows
+            .iter()
+            .find(|(p, _)| p.ends_with("f0.tmp"))
+            .expect("应扫到 f0.tmp");
+        let parsed = crate::execute::locking::parse_occupied_by(occupied.1.as_deref());
+        assert_eq!(parsed.len(), 1, "占用标记应写入 cleanup_item.occupied_by");
+        assert_eq!(parsed[0].pid, 123);
+        assert_eq!(parsed[0].app_name, "notepad.exe");
+        let free = rows.iter().find(|(p, _)| p.ends_with("f1.tmp")).unwrap();
+        assert!(free.1.is_none(), "探测返回 None 时静默降级、不写占用标记");
+    }
+
+    #[test]
+    fn scan_occupancy_probe_respects_orchestrator_budget() {
+        let (_cache, conn) = setup_orchestrator_rule(3);
+        let emitter = crate::ipc::progress::NoopEmitter;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_inner = calls.clone();
+        let probe: LockingProbeCallback = Arc::new(move |_path, _size, _prefer| {
+            calls_inner.fetch_add(1, Ordering::Relaxed);
+            Some(vec![crate::execute::locking::LockingProcess {
+                pid: 555,
+                app_name: "chrome.exe".to_string(),
+                service_name: None,
+            }])
+        });
+        let orch = ScanOrchestrator::new(1, &conn, &emitter)
+            .with_locking_probe(probe)
+            .with_locking_probe_budget(LockingProbeBudget {
+                max_items: 1,
+                max_duration: std::time::Duration::from_secs(60),
+            });
+
+        let mut summary = OrchestratorSummary::default();
+        let resolved = orch.resolved_locking_probe();
+        orch.run_user_rules(&mut summary, &resolved);
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "预算只允许探测 1 项");
+        assert_eq!(summary.total_items, 3, "超预算仍应完成全量扫描");
+        let marked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cleanup_item
+                 WHERE module_code = 'user_rules' AND occupied_by IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 1, "超预算条目应保持未标记，而不是让扫描失败");
     }
 }

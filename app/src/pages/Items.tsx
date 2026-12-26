@@ -56,6 +56,8 @@ interface PendingItem {
   /** task-083：来自规则库的「删了会怎样 / 怎么重建」，可能为空。 */
   impactNote: string | null;
   rebuildNote: string | null;
+  /** issue #59：扫描阶段标记的占用进程；未占用/降级为空数组或缺失。 */
+  occupiedBy?: LockingProcess[] | null;
 }
 
 /** task-083：软件缓存模块的代码，与 `engine::scan::modules::software_cache::MODULE_CODE` 一致。 */
@@ -195,6 +197,31 @@ interface RetryLockedResp {
   summary: ExecuteSummary;
 }
 
+/** issue #59：cleanup_preflight 的单项占用明细。 */
+interface PreflightOccupiedItem {
+  itemId: number;
+  path: string;
+  processes: LockingProcess[];
+  refused: RefusedProcess[];
+}
+
+/** issue #59：cleanup_preflight 响应体（与 engine::execute::locking 对齐）。 */
+interface CleanupPreflightResp {
+  totalItems: number;
+  occupiedItems: PreflightOccupiedItem[];
+  occupiedItemIds: number[];
+  remainingItemIds: number[];
+  allOccupied: boolean;
+  refusedProcesses: RefusedProcess[];
+}
+
+/** issue #59：cleanup_close_locking_processes 响应体。 */
+interface CloseLockingResp {
+  closed: LockingProcess[];
+  refused: RefusedProcess[];
+  failedPaths: string[];
+}
+
 /** 清理/重试结果条状态（tone 决定绿/红，failures 决定明细与重试按钮）。 */
 interface ResultState {
   tone: "ok" | "fail";
@@ -264,6 +291,12 @@ type Preview =
   | { kind: "empty" }
   | { kind: "blocked"; blocked: BlockedItem[] }
   | { kind: "error"; message: string };
+
+/** issue #59：清理前占用预检态（保持本次提交的 id 与后端预检结果）。 */
+interface PreflightState {
+  ids: number[];
+  resp: CleanupPreflightResp;
+}
 
 /**
  * issue #53：只有 L1 / L2 允许勾选与提交。
@@ -352,6 +385,22 @@ function buildCleanupConfirmText(ids: number[], resp: DryRunResp, rows: PendingI
   return lines.join("\n");
 }
 
+/** issue #59：关闭占用进程前的二次确认文案（进程清单 + 数据丢失/自动重启提示）。 */
+function buildCloseProcessesConfirmText(
+  procs: LockingProcess[],
+  autoRestartOnClose: boolean,
+): string {
+  const list = procs.map(formatProc).join("\n");
+  const restartHint = autoRestartOnClose
+    ? "\n注意：本次会在关闭后自动重启被关闭且支持重启的进程。"
+    : "";
+  return (
+    `即将请求关闭以下占用进程：\n${list}\n\n` +
+    `未保存的数据可能丢失；关闭成功后将重新预演并继续清理本次所选文件。\n` +
+    `注意：同一控制台内的相关进程可能一并关闭。${restartHint}\n是否继续？`
+  );
+}
+
 /** 预览面板统一底色/文字/边框（与既有 result 提示条同风格）。 */
 const panelStyle = (bg: string, fg: string, border: string): React.CSSProperties => ({
   marginBottom: 12,
@@ -362,6 +411,35 @@ const panelStyle = (bg: string, fg: string, border: string): React.CSSProperties
   color: fg,
   border: `1px solid ${border}`,
 });
+
+/** task-060：关闭进程进度条（retry 与 issue #59 预检关闭复用）。 */
+function ShutdownProgress({ secs }: { secs: number }) {
+  return (
+    <div style={{ marginTop: 8, maxWidth: 380 }}>
+      <div style={{ fontSize: 12, color: "#d97706", marginBottom: 4 }}>
+        正在关闭进程… 已等 {secs}s（最多 30s）
+        {secs > 30 ? "，已超过预期，仍在等待系统响应" : ""}
+      </div>
+      <div
+        style={{
+          height: 6,
+          background: "#fde68a",
+          borderRadius: 3,
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            height: "100%",
+            width: `${Math.min(100, (secs / 30) * 100)}%`,
+            background: "#d97706",
+            transition: "width 300ms linear",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
 
 const thStyle: React.CSSProperties = {
   textAlign: "left",
@@ -437,6 +515,10 @@ export default function Items({
   // task-040 预览态。
   const [previewing, setPreviewing] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
+  // issue #59：清理前占用预检态 + 关闭占用进程态。
+  const [preflighting, setPreflighting] = useState(false);
+  const [preflight, setPreflight] = useState<PreflightState | null>(null);
+  const [closingOccupied, setClosingOccupied] = useState(false);
 
   // task-081：表格行 hover 高亮。
   //
@@ -510,6 +592,7 @@ export default function Items({
       setMsg("");
       // C8：列表重拉后旧预览可能已过期，先清掉。
       setPreview(null);
+      setPreflight(null);
       try {
         const resp = await api<PendingPage>("cleanup_list_pending", {
           page: p,
@@ -547,6 +630,7 @@ export default function Items({
   // issue #53：任何勾选变化都必须立即让旧 DryRun 预演/凭证失效。
   const changeSelection = useCallback((next: Set<number>) => {
     setPreview(null);
+    setPreflight(null);
     setSelected(next);
   }, []);
 
@@ -671,6 +755,7 @@ export default function Items({
       return next;
     });
     setPreview(null);
+    setPreflight(null);
   };
 
   const totalSelectedBytes = rows
@@ -694,7 +779,7 @@ export default function Items({
   }, [l1Rows, changeSelection]);
 
   // task-049：三态互斥（清理 / 重试 / 预览 任一为真时，其余操作按钮禁用）。
-  const busy = cleaning || retrying || previewing;
+  const busy = cleaning || retrying || previewing || preflighting || closingOccupied;
 
   // issue #53：防止重复点击在 React state 落地前发出两次预演/执行请求。
   // 后端一次性凭证仍会兜底，但前端不应主动制造重复 UAC / 重复删除。
@@ -764,6 +849,7 @@ export default function Items({
       setResult(null);
       // C8：清理开始后预演结果会被消费，立即清掉旧预览。
       setPreview(null);
+      setPreflight(null);
       try {
         // task-062：含 L2 风险项时后端会先建系统还原点（弹一次 UAC）。
         // 用 apiRaw 而不是 api——需要接住 2007（还原点失败）这个业务码，
@@ -847,8 +933,25 @@ export default function Items({
 
   /**
    * 清理入口（「清理已选」）：
-   * DryRun 预演（复用或补跑）→ 展示确认信息 → 用户确认 → 携带凭证执行。
+   * issue #59：占用预检 →（有占用则展示三选一面板）→ DryRun 预演 → 确认 → 执行。
    */
+  const runPreflight = useCallback(
+    async (ids: number[]): Promise<CleanupPreflightResp | null> => {
+      setPreflighting(true);
+      try {
+        const env = await apiRaw<CleanupPreflightResp>("cleanup_preflight", { itemIds: ids });
+        if (env.code === 0 && env.data) return env.data;
+        return null;
+      } catch {
+        // 预检失败/命令未注册时静默降级：不阻断既有 DryRun 门禁与执行期重试链路。
+        return null;
+      } finally {
+        setPreflighting(false);
+      }
+    },
+    [],
+  );
+
   const runCleanup = useCallback(
     async (requestedIds: number[]) => {
       if (requestedIds.length === 0 || busy || actionInFlight.current) return;
@@ -868,6 +971,17 @@ export default function Items({
       }
       actionInFlight.current = true;
       try {
+        // issue #59：清理前占用预检。拿到明确占用清单时停在预检面板，等用户三选一；
+        // 无占用或预检降级时保持既有 DryRun 门禁链路不变。
+        const pre = await runPreflight(ids);
+        if (pre && pre.occupiedItems.length > 0) {
+          // 旧 DryRun 预览/凭证对应原始集合，进入预检后必须失效。
+          setPreview(null);
+          setPreflight({ ids, resp: pre });
+          setResult(null);
+          return;
+        }
+        setPreflight(null);
         const dry = await runDryRun(ids, false);
         if (!dry) return; // blocked / empty / error 已由预览面板展示，绝不进入 execute
         const go = window.confirm(buildCleanupConfirmText(ids, dry.resp, rows));
@@ -877,13 +991,149 @@ export default function Items({
         actionInFlight.current = false;
       }
     },
-    [busy, rows, runDryRun, executeCleanup],
+    [busy, rows, runPreflight, runDryRun, executeCleanup],
   );
 
   const cleanup = useCallback(
     () => runCleanup(Array.from(selected)),
     [runCleanup, selected],
   );
+
+  /** issue #59：取消预检——不关闭任何进程、不删除任何文件。 */
+  const cancelPreflight = useCallback(() => {
+    if (busy) return;
+    setPreflight(null);
+  }, [busy]);
+
+  /**
+   * issue #59：跳过被占用项。
+   * 仅清理未占用子集；集合已变化，必须强制重新 DryRun 获取绑定新集合的 token。
+   */
+  const skipOccupied = useCallback(async () => {
+    if (!preflight || busy || actionInFlight.current) return;
+    const resp = preflight.resp;
+    const remaining = resp.remainingItemIds ?? [];
+    if (resp.allOccupied || remaining.length === 0) {
+      setPreflight(null);
+      setResult({
+        tone: "fail",
+        headline: "本次所选条目全部被占用，已停止清理；未删除任何文件",
+        failures: [],
+        refused: resp.refusedProcesses ?? [],
+      });
+      return;
+    }
+    actionInFlight.current = true;
+    try {
+      setPreflight(null);
+      const dry = await runDryRun(remaining, true);
+      if (!dry) return;
+      const go = window.confirm(buildCleanupConfirmText(remaining, dry.resp, rows));
+      if (!go) return;
+      await executeCleanup(remaining, dry.token);
+    } finally {
+      actionInFlight.current = false;
+    }
+  }, [preflight, busy, runDryRun, rows, executeCleanup]);
+
+  /**
+   * issue #59：关闭占用进程并继续。
+   * 复用后端 shutdown_locking_processes 护栏与进度事件；只在全部关闭成功后才继续，
+   * 且重新 DryRun 绑定新 token 后再 execute，不绕过 #53 门禁。
+   */
+  const closeOccupiedAndContinue = useCallback(async () => {
+    if (!preflight || busy || actionInFlight.current) return;
+    const { ids, resp } = preflight;
+    const occupiedIds = resp.occupiedItemIds ?? [];
+    if (occupiedIds.length === 0) return;
+    if ((resp.refusedProcesses ?? []).length > 0) {
+      setResult({
+        tone: "fail",
+        headline: "存在受保护/未知进程，无法自动关闭占用进程；请选择跳过被占用项或取消",
+        failures: [],
+        refused: resp.refusedProcesses,
+      });
+      return;
+    }
+    const procs = dedupeProcs(resp.occupiedItems.flatMap((item) => item.processes ?? []));
+    const confirmed = window.confirm(buildCloseProcessesConfirmText(procs, autoRestartOnClose));
+    if (!confirmed) return;
+
+    actionInFlight.current = true;
+    setClosingOccupied(true);
+    setShutdownSecs(0);
+    let unlisten: (() => void) | null = null;
+    try {
+      try {
+        unlisten = await listen<{ elapsedSecs: number }>("shutdown://progress", (e) => {
+          setShutdownSecs(e.payload.elapsedSecs);
+        });
+      } catch {
+        // 订阅失败不影响关闭主流程，仅进度条不出现。
+      }
+      let closeResp: CloseLockingResp | null = null;
+      try {
+        const env = await apiRaw<CloseLockingResp>("cleanup_close_locking_processes", {
+          itemIds: occupiedIds,
+        });
+        if (env.code !== 0 || !env.data) {
+          throw new Error(env.message || `关闭占用进程失败（code=${env.code}）`);
+        }
+        closeResp = env.data;
+      } catch (e) {
+        setPreflight(null);
+        setResult({
+          tone: "fail",
+          headline: `关闭占用进程失败：${String(e)}；未执行任何删除`,
+          failures: [],
+          refused: [],
+        });
+        return;
+      } finally {
+        // 关闭阶段结束立即收掉进度条，避免后续 DryRun/清理阶段仍显示「正在关闭进程」。
+        unlisten?.();
+        unlisten = null;
+        setShutdownSecs(null);
+        setClosingOccupied(false);
+      }
+      if (!closeResp) return;
+      if (closeResp.refused.length > 0 || closeResp.failedPaths.length > 0) {
+        // 护栏拒绝或查询/关闭失败：整批不继续清理，清晰展示拒绝原因。
+        const refusedNote =
+          closeResp.refused.length > 0
+            ? "因存在受保护或未知进程，整批未关闭任何进程"
+            : "部分路径关闭占用进程失败";
+        setPreflight(null);
+        setResult({
+          tone: "fail",
+          headline: `关闭占用进程未完成：${refusedNote}；未执行任何删除`,
+          failures: closeResp.failedPaths.map((path, idx) => ({
+            itemId: -(idx + 1),
+            path,
+            deleted: false,
+            alreadyGone: false,
+            bytesFreed: 0,
+            error: "关闭占用进程失败",
+            lockingProcesses: [],
+          })),
+          refused: closeResp.refused,
+        });
+        return;
+      }
+      // 关闭成功（或已无占用）：集合/占用状态已变化，强制重新 DryRun 绑定新 token。
+      setPreflight(null);
+      const dry = await runDryRun(ids, true);
+      if (!dry) return;
+      const go = window.confirm(buildCleanupConfirmText(ids, dry.resp, rows));
+      if (!go) return;
+      await executeCleanup(ids, dry.token);
+    } finally {
+      unlisten?.();
+      setShutdownSecs(null);
+      setClosingOccupied(false);
+      actionInFlight.current = false;
+    }
+  }, [preflight, busy, autoRestartOnClose, runDryRun, rows, executeCleanup]);
 
   // task-063：导出报告。把本次清理结果原样传回后端渲染（结果只在前端内存里）。
   const exportReport = useCallback(
@@ -1115,6 +1365,45 @@ export default function Items({
       <td style={tdStyle}>{formatBytes(r.sizeBytes)}</td>
       <td style={tdStyle}>{r.moduleCode}</td>
       <td style={tdStyle}>#{r.sessionId}</td>
+      {/* issue #59：扫描阶段标记的占用状态与占用进程。 */}
+      <td style={tdStyle}>
+        {(r.occupiedBy?.length ?? 0) > 0 ? (
+          <div>
+            <span
+              title={`占用进程：${dedupeProcs(r.occupiedBy ?? []).map(formatProc).join("、")}`}
+              style={{
+                display: "inline-block",
+                padding: "1px 6px",
+                borderRadius: 4,
+                fontSize: 11,
+                fontWeight: 600,
+                color: "#d97706",
+                background: "rgba(217, 119, 6, 0.18)",
+                border: "1px solid rgba(217, 119, 6, 0.6)",
+                whiteSpace: "nowrap",
+              }}
+            >
+              占用中
+            </span>
+            <div
+              style={{
+                marginTop: 2,
+                fontSize: 11,
+                color: "var(--text-muted)",
+                fontFamily: "monospace",
+                maxWidth: 180,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {dedupeProcs(r.occupiedBy ?? []).map(formatProc).join(", ")}
+            </div>
+          </div>
+        ) : (
+          <span style={{ color: "var(--text-muted)" }}>—</span>
+        )}
+      </td>
     </tr>
   );
 
@@ -1136,7 +1425,7 @@ export default function Items({
       if (isSoftware && g.items.length > 1) {
         out.push(
           <tr key={`grp-${g.label}`} style={{ background: "var(--bg)" }}>
-            <td colSpan={7} style={{ ...tdStyle, paddingLeft: 8 }}>
+            <td colSpan={8} style={{ ...tdStyle, paddingLeft: 8 }}>
               <button
                 type="button"
                 onClick={() => toggleSoftware(g.label)}
@@ -1399,7 +1688,7 @@ export default function Items({
             cursor: selected.size === 0 || busy ? "not-allowed" : "pointer",
           }}
         >
-          {cleaning ? "清理中…" : "清理已选"}
+          {cleaning ? "清理中…" : preflighting ? "预检中…" : "清理已选"}
         </button>
       </div>
 
@@ -1550,36 +1839,128 @@ export default function Items({
             </button>
           )}
 
-          {/* task-060：关闭进程期间的进度反馈。
-              RmShutdown 是阻塞调用、最坏等 30s，此前用户只看到按钮文字变化，
-              会以为卡死。这里按后端每秒推送的「已等秒数」画线性进度条；
-              超过 30s 不报错、继续显示，只是补一句「仍在等待系统响应」——
-              因为 RmShutdown 没有超时参数，我们也中断不了它。 */}
-          {retrying && shutdownSecs !== null && (
-            <div style={{ marginTop: 8, maxWidth: 380 }}>
-              <div style={{ fontSize: 12, color: "#d97706", marginBottom: 4 }}>
-                正在关闭进程… 已等 {shutdownSecs}s（最多 30s）
-                {shutdownSecs > 30 ? "，已超过预期，仍在等待系统响应" : ""}
+          {/* task-060：关闭进程期间的进度反馈（issue #59 关闭占用进程复用）。 */}
+          {retrying && shutdownSecs !== null && <ShutdownProgress secs={shutdownSecs} />}
+        </div>
+      )}
+
+      {/* issue #59：清理前占用预检面板——列被占用清单并三选一。 */}
+      {preflight && (
+        <div
+          data-testid="cleanup-preflight"
+          style={panelStyle("rgba(234, 179, 8, 0.14)", "#ca8a04", "rgba(234, 179, 8, 0.5)")}
+        >
+          <div style={{ fontWeight: 600, marginBottom: 6 }}>
+            清理前预检：{preflight.resp.occupiedItems.length} 项被占用（共{" "}
+            {preflight.resp.totalItems} 项）
+          </div>
+          <div style={{ fontSize: 12, marginBottom: 8, lineHeight: 1.6, color: "var(--text)" }}>
+            以下文件正被其它进程占用，直接清理可能失败。请选择处理方式：
+          </div>
+          {preflight.resp.occupiedItems.map((item) => (
+            <div key={item.itemId} style={{ marginBottom: 6, lineHeight: 1.6 }}>
+              <div style={{ fontFamily: "monospace", fontSize: 12 }}>{item.path}</div>
+              <div style={{ fontSize: 12 }}>
+                占用进程：
+                {(item.processes ?? []).length > 0
+                  ? dedupeProcs(item.processes).map(formatProc).join("、")
+                  : "未知"}
               </div>
-              <div
-                style={{
-                  height: 6,
-                  background: "#fde68a",
-                  borderRadius: 3,
-                  overflow: "hidden",
-                }}
-              >
-                <div
-                  style={{
-                    height: "100%",
-                    width: `${Math.min(100, (shutdownSecs / 30) * 100)}%`,
-                    background: "#d97706",
-                    transition: "width 300ms linear",
-                  }}
-                />
-              </div>
+              {(item.refused ?? []).length > 0 && (
+                <div style={{ fontSize: 12, color: "#ef4444" }}>
+                  受保护未关闭：
+                  {item.refused.map((r) => `${r.appName}（${r.reason}）`).join("、")}
+                </div>
+              )}
+            </div>
+          ))}
+          {(preflight.resp.refusedProcesses ?? []).length > 0 && (
+            <div
+              data-testid="preflight-refused"
+              style={{
+                marginTop: 6,
+                padding: "6px 8px",
+                borderRadius: 4,
+                background: "rgba(220, 38, 38, 0.14)",
+                color: "#ef4444",
+                border: "1px solid rgba(220, 38, 38, 0.4)",
+              }}
+            >
+              以下进程受保护或无法识别，按护栏规则整批不会关闭任何进程：
+              {preflight.resp.refusedProcesses
+                .map((r) => `${r.appName} (PID ${r.pid})（${r.reason}）`)
+                .join("、")}
             </div>
           )}
+          {preflight.resp.allOccupied && (
+            <div style={{ marginTop: 6, fontSize: 12, color: "var(--text)" }}>
+              本次所选条目全部被占用；选择「跳过被占用项」将没有可清理项。
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={() => void closeOccupiedAndContinue()}
+              disabled={busy || (preflight.resp.refusedProcesses ?? []).length > 0}
+              title={
+                (preflight.resp.refusedProcesses ?? []).length > 0
+                  ? "存在受保护/未知进程，不能自动关闭；请跳过被占用项或取消"
+                  : "关闭占用进程后重新预演并继续清理全部所选条目"
+              }
+              style={{
+                padding: "6px 14px",
+                borderRadius: 6,
+                border: "1px solid #b45309",
+                background:
+                  busy || (preflight.resp.refusedProcesses ?? []).length > 0
+                    ? "rgba(217, 119, 6, 0.3)"
+                    : "#d97706",
+                color:
+                  busy || (preflight.resp.refusedProcesses ?? []).length > 0
+                    ? "var(--text-muted)"
+                    : "#fff",
+                cursor:
+                  busy || (preflight.resp.refusedProcesses ?? []).length > 0
+                    ? "not-allowed"
+                    : "pointer",
+              }}
+            >
+              {closingOccupied ? "关闭占用进程中…" : "关闭占用进程并继续"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void skipOccupied()}
+              disabled={busy}
+              style={{
+                padding: "6px 14px",
+                borderRadius: 6,
+                border: "1px solid #2563eb",
+                background: busy ? "rgba(37, 99, 235, 0.3)" : "#2563eb",
+                color: busy ? "var(--text-muted)" : "#fff",
+                cursor: busy ? "not-allowed" : "pointer",
+              }}
+            >
+              {(preflight.resp.remainingItemIds ?? []).length > 0
+                ? `跳过被占用项（仅清理其余 ${preflight.resp.remainingItemIds.length} 项）`
+                : "跳过被占用项"}
+            </button>
+            <button
+              type="button"
+              onClick={cancelPreflight}
+              disabled={busy}
+              style={{
+                padding: "6px 14px",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "var(--text)",
+                cursor: busy ? "not-allowed" : "pointer",
+              }}
+            >
+              取消
+            </button>
+          </div>
+          {closingOccupied && shutdownSecs !== null && <ShutdownProgress secs={shutdownSecs} />}
         </div>
       )}
 
@@ -1692,12 +2073,13 @@ export default function Items({
               <th style={{ ...thStyle, width: 100 }}>大小</th>
               <th style={{ ...thStyle, width: 80 }}>模块</th>
               <th style={{ ...thStyle, width: 80 }}>Session</th>
+              <th style={{ ...thStyle, width: 180 }}>占用</th>
             </tr>
           </thead>
           <tbody>
             {rows.length === 0 && (
               <tr>
-                <td colSpan={7} style={{ ...tdStyle, color: "var(--text-muted)", textAlign: "center" }}>
+                <td colSpan={8} style={{ ...tdStyle, color: "var(--text-muted)", textAlign: "center" }}>
                   暂无待清理项
                 </td>
               </tr>

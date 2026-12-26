@@ -39,7 +39,7 @@
 
 /// 占用进程的最小可序列化视图（给前端 toast 用）。
 // task-063：加 Deserialize（ExecResult 反序列化需要，前端回传清理结果给报告）。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LockingProcess {
     pub pid: u32,
@@ -55,7 +55,7 @@ pub struct LockingProcess {
 /// 进程，被护栏拒绝的保护进程也会被一并请求关闭——那样 `refused` 里写「受保护
 /// 未关闭」就与事实相反。所以现在的语义是：**只要存在被拒绝的进程，整批都不关**，
 /// 此时 `closed` 必为空、`refused` 就是这次枚举到的全部被拒进程。
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShutdownOutcome {
     /// 已请求关闭（`RmShutdown` 返回成功）的进程。
@@ -65,7 +65,7 @@ pub struct ShutdownOutcome {
 }
 
 /// task-049：被护栏拒绝的进程。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusedProcess {
     pub pid: u32,
@@ -87,6 +87,53 @@ pub struct RetryLockedResp {
     pub shutdown: ShutdownOutcome,
     /// 关闭后重新执行删除的汇总（与 `cleanup_execute` 同一 shape）。
     pub summary: crate::execute::executor::ExecuteSummary,
+}
+
+/// issue #59：预检中被占用的单个清理项。
+///
+/// `processes` 是当前枚举出的占用进程（含 pid / appName / serviceName）；
+/// `refused` 是护栏判定为不可关闭的进程及稳定拒绝原因。两者都由后端算出，
+/// 前端只负责展示，不自行猜测哪些进程可以关闭。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightOccupiedItem {
+    pub item_id: i64,
+    pub path: String,
+    pub processes: Vec<LockingProcess>,
+    pub refused: Vec<RefusedProcess>,
+}
+
+/// issue #59：`cleanup_preflight` 命令的响应体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPreflightResp {
+    /// 本次提交清理的规范化条目总数。
+    pub total_items: usize,
+    /// 被占用条目及占用进程明细（按 itemId 升序）。
+    pub occupied_items: Vec<PreflightOccupiedItem>,
+    /// 被占用条目 id（升序）。
+    pub occupied_item_ids: Vec<i64>,
+    /// 剔除被占用项后仍可继续清理的条目 id（升序）。
+    pub remaining_item_ids: Vec<i64>,
+    /// 是否所有条目均被占用（跳过将无任何可清理项）。
+    pub all_occupied: bool,
+    /// 全批次去重后的受保护/未知进程（任何一项非空都意味着不能自动关闭整批）。
+    pub refused_processes: Vec<RefusedProcess>,
+}
+
+/// issue #59：`cleanup_close_locking_processes` 命令的响应体。
+///
+/// 只关闭占用进程，不删除任何文件；删除仍必须走 `cleanup_dry_run` →
+/// `cleanup_execute` 的 DryRun 门禁链路。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseLockingResp {
+    /// 已请求关闭的进程（按 pid 去重）。
+    pub closed: Vec<LockingProcess>,
+    /// 被护栏拒绝、绝不关闭的进程（mixed fail-closed：非空时 closed 应为空）。
+    pub refused: Vec<RefusedProcess>,
+    /// 查询或关闭失败的路径；非空时前端不得继续清理。
+    pub failed_paths: Vec<String>,
 }
 
 // ---- 护栏拒绝原因（稳定英文文案，前端直接展示，不翻译不改写） ----
@@ -212,6 +259,45 @@ pub(crate) fn is_protected_process(
     decide(app_name, service_name, pid, self_pid, image.as_deref())
 }
 
+/// 公共只读护栏判定入口（issue #59）：给定一条占用记录，返回拒绝原因或 `None`。
+///
+/// 内部复用 `is_protected_process`（PID → 映像名，失败 fail-closed）；调用方无需
+/// 也无法绕过护栏。仅用于扫描预检展示，不会触发任何关闭动作。
+pub fn locking_process_refusal_reason(process: &LockingProcess) -> Option<&'static str> {
+    is_protected_process(
+        &process.app_name,
+        process.service_name.as_deref(),
+        process.pid,
+        std::process::id(),
+    )
+}
+
+/// 一批占用进程的护栏评估（issue #59）：
+///
+/// - 全部可关闭 → `(closable, [])`；
+/// - 存在任何受保护/未知进程 → `([], refused)`（mixed fail-closed：整批不关）。
+///
+/// 这是只读分类入口，不执行 `RmShutdown`；真正关闭仍必须走
+/// [`shutdown_locking_processes`]，那里会再次执行同一护栏。
+pub fn evaluate_locking_processes(
+    lockers: &[LockingProcess],
+) -> (Vec<LockingProcess>, Vec<RefusedProcess>) {
+    let self_pid = std::process::id();
+    let mut closable = Vec::new();
+    let mut refused = Vec::new();
+    for lp in lockers {
+        match is_protected_process(&lp.app_name, lp.service_name.as_deref(), lp.pid, self_pid) {
+            Some(reason) => refused.push(RefusedProcess {
+                pid: lp.pid,
+                app_name: lp.app_name.clone(),
+                reason: reason.to_string(),
+            }),
+            None => closable.push(lp.clone()),
+        }
+    }
+    apply_mixed_fail_closed(closable, refused)
+}
+
 /// 批量判定的收口：落实 mixed fail-closed。
 ///
 /// mixed fail-closed（task-049b，评审 Bug #2）：`RmShutdown` 是会话级的，
@@ -319,6 +405,284 @@ pub fn who_is_locking(path: &str) -> Result<Vec<LockingProcess>, String> {
         let _ = path;
         Ok(Vec::new())
     }
+}
+
+/// 解析 `cleanup_item.occupied_by` 里的 JSON。空值或损坏 JSON 一律静默降级为空表。
+pub fn parse_occupied_by(raw: Option<&str>) -> Vec<LockingProcess> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<LockingProcess>>(raw).unwrap_or_default()
+}
+
+/// 序列化占用进程用于落库；空列表返回 `None`（保持 `occupied_by` 为 NULL）。
+pub fn serialize_occupied_by(lockers: &[LockingProcess]) -> Option<String> {
+    if lockers.is_empty() {
+        return None;
+    }
+    serde_json::to_string(lockers).ok()
+}
+
+/// issue #59：占用探测回调。
+///
+/// - `path` / `size_bytes`：待探测文件及大小；
+/// - `prefer_rm`：调用方已知该条目可能被占用（例如扫描预检复核旧标记），希望尽量
+///   用 Restart Manager 拿到完整进程列表；
+/// - 返回 `Some(lockers)` 表示探测成功（空数组 = 未占用），`None` 表示当前平台
+///   不支持 / 查询失败 / 预算耗尽，调用方应静默降级。
+pub type LockingProbeCallback =
+    std::sync::Arc<dyn Fn(&str, i64, bool) -> Option<Vec<LockingProcess>> + Send + Sync>;
+
+/// issue #59：探测层数量/时间预算，防止全量扫描被占用查询拖慢。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockingProbeBudget {
+    pub max_items: usize,
+    pub max_duration: std::time::Duration,
+}
+
+impl Default for LockingProbeBudget {
+    fn default() -> Self {
+        Self {
+            max_items: 4096,
+            max_duration: std::time::Duration::from_millis(600),
+        }
+    }
+}
+
+/// 给任意探测回调套一层统一的「最多探测 N 项 / 最多耗时 T」预算。
+///
+/// 预算耗尽后继续返回 `None`（静默降级），不会让扫描失败；每个回调实例共享
+/// 同一份计数，因此编排器在一次扫描里只需包一次。
+pub fn budgeted_locking_probe(
+    inner: LockingProbeCallback,
+    budget: LockingProbeBudget,
+) -> LockingProbeCallback {
+    #[derive(Debug)]
+    struct BudgetState {
+        probed: usize,
+        /// 累计消耗在探测回调内部的耗时；扫描本身耗时不计入预算，
+        /// 否则多模块长扫描会在真正开始探测前就把预算耗尽。
+        spent: std::time::Duration,
+    }
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new(BudgetState {
+        probed: 0,
+        spent: std::time::Duration::ZERO,
+    }));
+    std::sync::Arc::new(move |path, size_bytes, prefer_rm| {
+        {
+            let mut guard = state.lock().ok()?;
+            if guard.probed >= budget.max_items || guard.spent >= budget.max_duration {
+                return None;
+            }
+            guard.probed += 1;
+        }
+        let started = std::time::Instant::now();
+        let result = inner(path, size_bytes, prefer_rm);
+        if let Ok(mut guard) = state.lock() {
+            guard.spent = guard.spent.saturating_add(started.elapsed());
+        }
+        result
+    })
+}
+
+/// issue #59：扫描/预检占用探测策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockingScanPolicy {
+    pub budget: LockingProbeBudget,
+    /// Restart Manager 查询次数上限（快速独占句柄探测不计入）。
+    pub max_rm_queries: usize,
+    /// 达到该大小的大项即使快速探测通过也会尝试 RM（受 `max_rm_queries` 约束）。
+    pub large_item_bytes: i64,
+}
+
+impl LockingScanPolicy {
+    pub fn scan_default() -> Self {
+        Self {
+            budget: LockingProbeBudget::default(),
+            max_rm_queries: 24,
+            large_item_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    pub fn preflight_default() -> Self {
+        Self {
+            budget: LockingProbeBudget {
+                max_items: 4096,
+                max_duration: std::time::Duration::from_millis(800),
+            },
+            max_rm_queries: 32,
+            large_item_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl Default for LockingScanPolicy {
+    fn default() -> Self {
+        Self::scan_default()
+    }
+}
+
+#[derive(Debug)]
+struct ScanProbeState {
+    probed: usize,
+    rm_queries: usize,
+    /// 累计消耗在快速探测 / RM 查询上的耗时（不含扫描本身）。
+    spent: std::time::Duration,
+}
+
+type QuickLockProbeFn = std::sync::Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+type RmQueryFn = std::sync::Arc<dyn Fn(&str) -> Result<Vec<LockingProcess>, String> + Send + Sync>;
+
+/// issue #59：带预算的默认占用探测器。
+///
+/// 先用「不共享句柄的独占打开」做快速预筛（微秒级，不触发 RM）；只有命中共享
+/// 冲突的候选、或大项、或调用方要求复核时才查询 Restart Manager。查询次数与
+/// 总耗时都有上限；非 Windows、查询失败、预算耗尽都静默返回 `None`。
+pub struct ScanLockingProbe {
+    policy: LockingScanPolicy,
+    state: std::sync::Mutex<ScanProbeState>,
+    quick: QuickLockProbeFn,
+    rm_query: RmQueryFn,
+}
+
+impl ScanLockingProbe {
+    pub fn new(policy: LockingScanPolicy) -> Self {
+        Self {
+            policy,
+            state: std::sync::Mutex::new(ScanProbeState {
+                probed: 0,
+                rm_queries: 0,
+                spent: std::time::Duration::ZERO,
+            }),
+            quick: std::sync::Arc::new(quick_exclusive_lock_probe),
+            rm_query: std::sync::Arc::new(who_is_locking),
+        }
+    }
+
+    /// 探测一个路径。返回 `None` 表示降级/预算耗尽，不代表「未占用」。
+    pub fn probe(
+        &self,
+        path: &str,
+        size_bytes: i64,
+        prefer_rm: bool,
+    ) -> Option<Vec<LockingProcess>> {
+        #[cfg(not(windows))]
+        {
+            let _ = (path, size_bytes, prefer_rm, self);
+            None
+        }
+        #[cfg(windows)]
+        {
+            self.probe_inner(path, size_bytes, prefer_rm)
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn probe_inner(
+        &self,
+        path: &str,
+        size_bytes: i64,
+        prefer_rm: bool,
+    ) -> Option<Vec<LockingProcess>> {
+        {
+            let mut st = self.state.lock().ok()?;
+            if st.probed >= self.policy.budget.max_items
+                || st.spent >= self.policy.budget.max_duration
+            {
+                return None;
+            }
+            st.probed += 1;
+        }
+
+        let quick_started = std::time::Instant::now();
+        let quick = (self.quick)(path);
+        if let Ok(mut st) = self.state.lock() {
+            st.spent = st.spent.saturating_add(quick_started.elapsed());
+        }
+        if quick.is_none() && !prefer_rm {
+            return None;
+        }
+        let locked_candidate = quick.unwrap_or(false);
+        let need_rm = prefer_rm || locked_candidate || size_bytes >= self.policy.large_item_bytes;
+        if !need_rm {
+            return Some(Vec::new());
+        }
+
+        {
+            let mut st = self.state.lock().ok()?;
+            if st.rm_queries >= self.policy.max_rm_queries
+                || st.spent >= self.policy.budget.max_duration
+            {
+                // 大项且快速探测显示未占用：可安全降级为空；候选 / 需复核项
+                // 缺少 RM 结论时返回 None，让预检回退到扫描阶段的旧标记。
+                return if prefer_rm || locked_candidate {
+                    None
+                } else {
+                    Some(Vec::new())
+                };
+            }
+            st.rm_queries += 1;
+        }
+
+        let rm_started = std::time::Instant::now();
+        let rm_result = (self.rm_query)(path);
+        if let Ok(mut st) = self.state.lock() {
+            st.spent = st.spent.saturating_add(rm_started.elapsed());
+        }
+        match rm_result {
+            Ok(lockers) => Some(lockers),
+            Err(e) => {
+                eprintln!("[locking-probe] Restart Manager 查询失败，静默降级 {path}: {e}");
+                None
+            }
+        }
+    }
+
+    /// 转成编排器/runner 使用的回调。
+    pub fn into_callback(self) -> LockingProbeCallback {
+        let probe = std::sync::Arc::new(self);
+        std::sync::Arc::new(move |path, size_bytes, prefer_rm| {
+            probe.probe(path, size_bytes, prefer_rm)
+        })
+    }
+}
+
+/// 默认扫描占用探测回调（带预算 + Restart Manager 次数上限）。
+pub fn default_scan_locking_probe() -> LockingProbeCallback {
+    ScanLockingProbe::new(LockingScanPolicy::scan_default()).into_callback()
+}
+
+/// 快速独占句柄探测（Windows）：以 `dwDesiredAccess = 0`、`dwShareMode = 0` 打开。
+///
+/// - 打开成功 → `Some(false)`（当前没有与之冲突的句柄）；
+/// - 共享冲突 / 锁冲突 → `Some(true)`（候选占用，转交 Restart Manager 取进程明细）；
+/// - 文件不存在 → `Some(false)`；
+/// - 其他错误（权限不足等）→ `None`（无法判断，静默降级）。
+#[cfg(windows)]
+fn quick_exclusive_lock_probe(path: &str) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.access_mode(0).share_mode(0);
+    match opts.open(path) {
+        Ok(_) => Some(false),
+        Err(e) => match e.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION) => Some(true),
+            Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_PATH_NOT_FOUND) => Some(false),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(not(windows))]
+fn quick_exclusive_lock_probe(_path: &str) -> Option<bool> {
+    None
 }
 
 /// 关闭进度的回调类型（task-060）：参数是「已等待的秒数」（从调 `RmShutdown` 起算）。
@@ -1066,5 +1430,310 @@ mod tests {
         assert!(handle.is_none(), "None 回调不应起线程");
         // 停止标志仍然可用（调用方无条件 store，不应 panic）
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // ============ issue #59：占用标记、公共护栏与预算探测 ============
+
+    #[test]
+    fn occupied_by_json_round_trips_and_corrupt_degrades() {
+        let lockers = vec![
+            lp(123, "notepad.exe"),
+            LockingProcess {
+                pid: 456,
+                app_name: "spoolsv.exe".to_string(),
+                service_name: Some("Spooler".to_string()),
+            },
+        ];
+        let json = super::serialize_occupied_by(&lockers).expect("非空应序列化");
+        assert!(
+            json.contains("\"appName\":\"notepad.exe\""),
+            "JSON 应 camelCase: {json}"
+        );
+        assert!(
+            json.contains("\"serviceName\":\"Spooler\""),
+            "服务名应保留: {json}"
+        );
+        assert_eq!(super::parse_occupied_by(Some(&json)), lockers);
+
+        assert!(super::serialize_occupied_by(&[]).is_none());
+        assert!(super::parse_occupied_by(None).is_empty());
+        assert!(super::parse_occupied_by(Some("   ")).is_empty());
+        assert!(
+            super::parse_occupied_by(Some("[not-json")).is_empty(),
+            "损坏 JSON 应静默降级为空列表"
+        );
+    }
+
+    #[test]
+    fn public_guardrail_refuses_self_system_and_service() {
+        let me = lp(std::process::id(), "whatever.exe");
+        assert_eq!(super::locking_process_refusal_reason(&me), Some("self"));
+
+        let system = lp(0, "System");
+        assert_eq!(
+            super::locking_process_refusal_reason(&system),
+            Some("system process")
+        );
+
+        let service = LockingProcess {
+            pid: 987_654,
+            app_name: "spoolsv.exe".to_string(),
+            service_name: Some("Spooler".to_string()),
+        };
+        assert_eq!(
+            super::locking_process_refusal_reason(&service),
+            Some("windows service")
+        );
+    }
+
+    #[test]
+    fn evaluate_locking_processes_applies_mixed_fail_closed() {
+        // pid 0 必然被拒绝；即便另一条是可关进程，mixed fail-closed 也让 closable 为空。
+        let lockers = vec![lp(987_654, "notepad.exe"), lp(0, "System")];
+        let (closable, refused) = super::evaluate_locking_processes(&lockers);
+        assert!(
+            closable.is_empty(),
+            "存在受保护进程时必须整批不关: {closable:?}"
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|r| r.pid == 0 && r.reason == "system process"),
+            "必须报告受保护进程及原因: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn budgeted_probe_stops_after_max_items() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_inner = calls.clone();
+        let inner: super::LockingProbeCallback = Arc::new(move |_path, _size, _prefer| {
+            calls_inner.fetch_add(1, Ordering::Relaxed);
+            Some(vec![lp(7, "notepad.exe")])
+        });
+        let probe = super::budgeted_locking_probe(
+            inner,
+            super::LockingProbeBudget {
+                max_items: 2,
+                max_duration: std::time::Duration::from_secs(60),
+            },
+        );
+        assert!(probe("a.tmp", 1, false).is_some());
+        assert!(probe("b.tmp", 1, false).is_some());
+        assert!(probe("c.tmp", 1, false).is_none(), "超出数量上限应降级");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "超预算后不应再调用底层探测"
+        );
+    }
+
+    #[test]
+    fn budgeted_probe_zero_duration_degrades_without_calling_inner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_inner = calls.clone();
+        let inner: super::LockingProbeCallback = Arc::new(move |_path, _size, _prefer| {
+            calls_inner.fetch_add(1, Ordering::Relaxed);
+            Some(Vec::new())
+        });
+        let probe = super::budgeted_locking_probe(
+            inner,
+            super::LockingProbeBudget {
+                max_items: 10,
+                max_duration: std::time::Duration::ZERO,
+            },
+        );
+        assert!(probe("a.tmp", 1, false).is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn budgeted_probe_ignores_idle_time_between_calls() {
+        use std::sync::Arc;
+
+        let inner: super::LockingProbeCallback = Arc::new(|_path, _size, _prefer| Some(Vec::new()));
+        let probe = super::budgeted_locking_probe(
+            inner,
+            super::LockingProbeBudget {
+                max_items: 10,
+                max_duration: std::time::Duration::from_millis(40),
+            },
+        );
+        assert!(probe("a.tmp", 1, false).is_some());
+        // 扫描本身耗时不消耗探测预算：空闲 80ms 后仍应允许继续探测。
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            probe("b.tmp", 1, false).is_some(),
+            "空闲时间不应计入占用探测预算"
+        );
+    }
+
+    #[test]
+    fn budgeted_probe_stops_after_duration_spent_in_probe() {
+        use std::sync::Arc;
+
+        let inner: super::LockingProbeCallback = Arc::new(|_path, _size, _prefer| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            Some(Vec::new())
+        });
+        let probe = super::budgeted_locking_probe(
+            inner,
+            super::LockingProbeBudget {
+                max_items: 10,
+                max_duration: std::time::Duration::from_millis(20),
+            },
+        );
+        assert!(probe("a.tmp", 1, false).is_some());
+        assert!(
+            probe("b.tmp", 1, false).is_none(),
+            "探测自身耗时超预算后应静默降级"
+        );
+    }
+
+    fn scan_probe_with(
+        policy: super::LockingScanPolicy,
+        quick: impl Fn(&str) -> Option<bool> + Send + Sync + 'static,
+        rm: impl Fn(&str) -> Result<Vec<LockingProcess>, String> + Send + Sync + 'static,
+    ) -> super::ScanLockingProbe {
+        super::ScanLockingProbe {
+            policy,
+            state: std::sync::Mutex::new(super::ScanProbeState {
+                probed: 0,
+                rm_queries: 0,
+                spent: std::time::Duration::ZERO,
+            }),
+            quick: std::sync::Arc::new(quick),
+            rm_query: std::sync::Arc::new(rm),
+        }
+    }
+
+    fn tight_probe_policy(
+        max_rm_queries: usize,
+        large_item_bytes: i64,
+    ) -> super::LockingScanPolicy {
+        super::LockingScanPolicy {
+            budget: super::LockingProbeBudget {
+                max_items: 10,
+                max_duration: std::time::Duration::from_secs(60),
+            },
+            max_rm_queries,
+            large_item_bytes,
+        }
+    }
+
+    #[test]
+    fn scan_probe_skips_rm_when_quick_probe_is_clear() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rm_calls = Arc::new(AtomicUsize::new(0));
+        let rm_calls_inner = rm_calls.clone();
+        let probe = scan_probe_with(
+            tight_probe_policy(4, 1024),
+            |_| Some(false),
+            move |_| {
+                rm_calls_inner.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(probe.probe_inner("small.tmp", 10, false), Some(Vec::new()));
+        assert_eq!(
+            rm_calls.load(Ordering::Relaxed),
+            0,
+            "快速探测通过时不应触发 RM"
+        );
+    }
+
+    #[test]
+    fn scan_probe_queries_rm_for_candidates_and_respects_rm_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rm_calls = Arc::new(AtomicUsize::new(0));
+        let rm_calls_inner = rm_calls.clone();
+        let probe = scan_probe_with(
+            tight_probe_policy(1, 1024),
+            |_| Some(true),
+            move |_| {
+                rm_calls_inner.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![lp(42, "chrome.exe")])
+            },
+        );
+        assert_eq!(
+            probe.probe_inner("locked.tmp", 10, false),
+            Some(vec![lp(42, "chrome.exe")])
+        );
+        assert_eq!(
+            probe.probe_inner("locked2.tmp", 10, false),
+            None,
+            "RM 次数耗尽后候选应静默降级"
+        );
+        assert_eq!(rm_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn scan_probe_queries_rm_for_large_items_even_if_quick_is_clear() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let rm_calls = Arc::new(AtomicUsize::new(0));
+        let rm_calls_inner = rm_calls.clone();
+        let probe = scan_probe_with(
+            tight_probe_policy(2, 100),
+            |_| Some(false),
+            move |_| {
+                rm_calls_inner.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![lp(77, "Code.exe")])
+            },
+        );
+        assert_eq!(
+            probe.probe_inner("big.bin", 100, false),
+            Some(vec![lp(77, "Code.exe")])
+        );
+        assert_eq!(rm_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn scan_probe_rm_failure_degrades_to_none() {
+        let probe = scan_probe_with(
+            tight_probe_policy(2, 100),
+            |_| Some(true),
+            |_| Err("RmStartSession failed".to_string()),
+        );
+        assert_eq!(
+            probe.probe_inner("locked.tmp", 10, false),
+            None,
+            "RM 查询失败必须静默降级，不得让扫描失败"
+        );
+    }
+
+    #[test]
+    fn scan_probe_prefer_rm_rechecks_stored_occupied_items() {
+        let probe = scan_probe_with(
+            tight_probe_policy(2, 100),
+            |_| Some(false),
+            |_| Ok(vec![lp(88, "notepad.exe")]),
+        );
+        assert_eq!(
+            probe.probe_inner("old-locked.tmp", 10, true),
+            Some(vec![lp(88, "notepad.exe")])
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn scan_probe_degrades_on_non_windows() {
+        let probe = super::ScanLockingProbe::new(super::LockingScanPolicy::scan_default());
+        assert_eq!(
+            probe.probe("anything", 1, true),
+            None,
+            "非 Windows 必须静默降级"
+        );
     }
 }

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use engine::db::conn::open;
+use engine::execute::locking::{LockingProbeCallback, LockingProcess};
 use engine::ipc::progress::{ProgressEmitter, ScanProgress};
 use engine::scan::modules::{temp, ScanItem};
 use engine::scan::ScanRunner;
@@ -208,6 +209,55 @@ fn insert_batch_with_empty_items_is_ok() {
     assert_eq!(s.items_inserted, 0);
     assert_eq!(s.total_bytes, 0);
     assert!(emitter.snapshot().is_empty());
+}
+
+/// issue #59：ScanRunner 注入占用探测后，把占用进程以 camelCase JSON 写入
+/// `cleanup_item.occupied_by`；探测降级（返回 None）时保持 NULL 且不影响入库。
+#[test]
+fn insert_batch_persists_occupied_by_and_degrades_on_probe_none() {
+    let (_dir, conn, sid) = setup();
+    let emitter = VecEmitter::default();
+    let probe: LockingProbeCallback = std::sync::Arc::new(|path, _size, _prefer| {
+        if path.ends_with("a.tmp") {
+            Some(vec![LockingProcess {
+                pid: 1234,
+                app_name: "notepad.exe".to_string(),
+                service_name: Some("Spooler".to_string()),
+            }])
+        } else {
+            None
+        }
+    });
+    let runner = ScanRunner::new(sid, &conn, &emitter).with_locking_probe(probe);
+    let items = vec![
+        ScanItem::new("temp", "user_temp", r"C:\T\a.tmp".to_string(), 100, 1),
+        ScanItem::new("temp", "user_temp", r"C:\T\b.tmp".to_string(), 200, 1),
+    ];
+
+    let summary = runner.insert_batch(&items).expect("探测降级不得让入库失败");
+    assert_eq!(summary.items_inserted, 2);
+
+    let rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT path, occupied_by FROM cleanup_item WHERE session_id=?1 ORDER BY id")
+        .unwrap()
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows[0].0, r"C:\T\a.tmp");
+    let raw = rows[0].1.as_deref().expect("占用项应有 occupied_by JSON");
+    assert!(
+        raw.contains("\"appName\":\"notepad.exe\""),
+        "应 camelCase: {raw}"
+    );
+    assert!(
+        raw.contains("\"serviceName\":\"Spooler\""),
+        "服务名应保留: {raw}"
+    );
+    let parsed = engine::execute::locking::parse_occupied_by(Some(raw));
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].pid, 1234);
+    assert_eq!(rows[1].1, None, "探测返回 None 时应降级为 NULL");
 }
 
 // ===================== ② Rust 扫描结果 =====================

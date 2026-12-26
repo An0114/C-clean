@@ -8,7 +8,7 @@
 //! 不再用 `std::env::current_dir()`（perMachine 安装后 current_dir 指向只读
 //! Program Files，DB/safe_box/rules 更新全部 EACCES）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -442,6 +442,396 @@ pub async fn cleanup_dry_run(
         issue_dry_run_ticket(&mut gate, &item_ids, snapshot, now_unix_secs())
     };
     Ok(Envelope::ok(dry_run_response_json(&resp, Some(&token))))
+}
+
+// ===================== issue #59：清理前占用预检与关闭编排 =====================
+//
+// 预检只读：读取扫描阶段落库的 `cleanup_item.occupied_by`，并尝试用带预算的
+// 实时探测复核；探测失败/超预算/非 Windows 时静默回退旧标记。前端拿到被占用
+// 清单后由用户三选一：关闭占用进程并继续 / 跳过被占用项 / 取消。
+//
+// 关闭命令只关闭进程、不删除文件；关闭成功后前端必须重新走 `cleanup_dry_run`
+// 获取绑定当前集合的一次性 `dryRunToken`，再调用 `cleanup_execute`，不得绕过门禁。
+
+/// issue #59：预检输入（DB 行 + 扫描阶段落库的占用标记）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreflightEntry {
+    item_id: i64,
+    path: String,
+    size_bytes: i64,
+    stored_processes: Vec<engine::execute::locking::LockingProcess>,
+}
+
+/// issue #59：关闭占用进程前的护栏评估计划（纯函数产物，便于确定性单测）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CloseLockingPlan {
+    /// 允许调用 `shutdown_locking_processes` 的路径（空 = 整批不关）。
+    paths_to_shutdown: Vec<String>,
+    /// 被护栏拒绝的进程（mixed fail-closed：非空时 `paths_to_shutdown` 必为空）。
+    refused: Vec<engine::execute::locking::RefusedProcess>,
+    /// `who_is_locking` 查询失败的路径（非空时整批不关）。
+    failed_paths: Vec<String>,
+}
+
+fn dedupe_lockers(
+    processes: Vec<engine::execute::locking::LockingProcess>,
+) -> Vec<engine::execute::locking::LockingProcess> {
+    let mut seen = HashSet::new();
+    processes
+        .into_iter()
+        .filter(|p| seen.insert(p.pid))
+        .collect()
+}
+
+/// issue #59：计算预检响应（纯函数，可注入占用 checker 与护栏分类器）。
+///
+/// - `checker` 返回 `Some(processes)` 表示实时探测成功（空数组 = 未占用）；
+///   返回 `None` 表示降级，回退到扫描阶段的 `stored_processes`；
+/// - `classify` 返回 `Some(reason)` 表示该进程受保护/未知、不可关闭；
+/// - 被占用集合与剩余集合都按规范化后的 itemId 升序输出。
+fn build_cleanup_preflight<F, C>(
+    item_ids: &[i64],
+    entries: &[PreflightEntry],
+    mut checker: F,
+    mut classify: C,
+) -> engine::execute::locking::CleanupPreflightResp
+where
+    F: FnMut(&PreflightEntry) -> Option<Vec<engine::execute::locking::LockingProcess>>,
+    C: FnMut(&engine::execute::locking::LockingProcess) -> Option<String>,
+{
+    use engine::execute::locking::{CleanupPreflightResp, PreflightOccupiedItem, RefusedProcess};
+
+    let all_ids = canonical_item_ids(item_ids);
+    let mut entries_by_id: HashMap<i64, &PreflightEntry> = HashMap::new();
+    for entry in entries {
+        entries_by_id.insert(entry.item_id, entry);
+    }
+
+    let mut occupied_items = Vec::new();
+    let mut occupied_set = HashSet::new();
+    let mut refused_processes: Vec<RefusedProcess> = Vec::new();
+    let mut refused_seen = HashSet::new();
+
+    // 按规范化 id 顺序遍历，保证响应顺序确定（前端与测试都依赖）。
+    for id in &all_ids {
+        let Some(entry) = entries_by_id.get(id) else {
+            continue;
+        };
+        let processes = dedupe_lockers(match checker(entry) {
+            Some(live) => live,
+            None => entry.stored_processes.clone(),
+        });
+        if processes.is_empty() {
+            continue;
+        }
+
+        let mut refused = Vec::new();
+        for process in &processes {
+            if let Some(reason) = classify(process) {
+                let item = RefusedProcess {
+                    pid: process.pid,
+                    app_name: process.app_name.clone(),
+                    reason,
+                };
+                if refused_seen.insert(process.pid) {
+                    refused_processes.push(item.clone());
+                }
+                refused.push(item);
+            }
+        }
+
+        occupied_set.insert(*id);
+        occupied_items.push(PreflightOccupiedItem {
+            item_id: *id,
+            path: entry.path.clone(),
+            processes,
+            refused,
+        });
+    }
+
+    let occupied_item_ids: Vec<i64> = all_ids
+        .iter()
+        .copied()
+        .filter(|id| occupied_set.contains(id))
+        .collect();
+    let remaining_item_ids: Vec<i64> = all_ids
+        .iter()
+        .copied()
+        .filter(|id| !occupied_set.contains(id))
+        .collect();
+    let all_occupied = !all_ids.is_empty() && remaining_item_ids.is_empty();
+
+    CleanupPreflightResp {
+        total_items: all_ids.len(),
+        occupied_items,
+        occupied_item_ids,
+        remaining_item_ids,
+        all_occupied,
+        refused_processes,
+    }
+}
+
+/// issue #59：关闭前护栏评估（纯函数）。
+///
+/// 任何路径查询失败、或任一进程被护栏拒绝，都让整批 `paths_to_shutdown` 为空，
+/// 复用既有 mixed fail-closed 语义（宁可不关，绝不误杀受保护/未知进程）。
+fn plan_close_locking_processes<C>(
+    checks: &[(
+        String,
+        Result<Vec<engine::execute::locking::LockingProcess>, String>,
+    )],
+    mut classify: C,
+) -> CloseLockingPlan
+where
+    C: FnMut(&engine::execute::locking::LockingProcess) -> Option<String>,
+{
+    use engine::execute::locking::RefusedProcess;
+
+    let mut failed_paths = Vec::new();
+    let mut paths_with_lockers = Vec::new();
+    let mut closable = Vec::new();
+    let mut refused: Vec<RefusedProcess> = Vec::new();
+    let mut closable_seen = HashSet::new();
+    let mut refused_seen = HashSet::new();
+
+    for (path, result) in checks {
+        match result {
+            Ok(lockers) => {
+                let lockers = dedupe_lockers(lockers.clone());
+                if lockers.is_empty() {
+                    continue;
+                }
+                paths_with_lockers.push(path.clone());
+                for locker in lockers {
+                    if let Some(reason) = classify(&locker) {
+                        if refused_seen.insert(locker.pid) {
+                            refused.push(RefusedProcess {
+                                pid: locker.pid,
+                                app_name: locker.app_name,
+                                reason,
+                            });
+                        }
+                    } else if closable_seen.insert(locker.pid) {
+                        closable.push(locker);
+                    }
+                }
+            }
+            Err(_) => failed_paths.push(path.clone()),
+        }
+    }
+
+    if !closable.is_empty() && !refused.is_empty() {
+        closable.clear();
+    }
+    let can_shutdown = failed_paths.is_empty() && refused.is_empty() && !closable.is_empty();
+    CloseLockingPlan {
+        paths_to_shutdown: if can_shutdown {
+            paths_with_lockers
+        } else {
+            Vec::new()
+        },
+        refused,
+        failed_paths,
+    }
+}
+
+/// issue #59：`cleanup.preflight`：列出本次清理中被占用的条目及占用进程。
+///
+/// 优先用带预算的实时探测复核；探测降级（非 Windows / RM 失败 / 预算耗尽）时
+/// 回退到扫描阶段写入 `cleanup_item.occupied_by` 的标记，保证扫描标记仍然生效。
+#[tauri::command]
+pub async fn cleanup_preflight(
+    item_ids: Vec<i64>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<Envelope<engine::execute::locking::CleanupPreflightResp>, String> {
+    if item_ids.is_empty() {
+        return Ok(Envelope::err(engine::ipc::error_codes::DRYRUN_EMPTY));
+    }
+    let canonical = canonical_item_ids(&item_ids);
+    let conn = engine::db::conn::open(&paths.data_root).map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::with_capacity(canonical.len());
+    for id in &canonical {
+        let row = conn.query_row(
+            "SELECT path, size_bytes, occupied_by FROM cleanup_item WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        );
+        match row {
+            Ok((path, size_bytes, occupied_raw)) => entries.push(PreflightEntry {
+                item_id: *id,
+                path,
+                size_bytes,
+                stored_processes: engine::execute::locking::parse_occupied_by(
+                    occupied_raw.as_deref(),
+                ),
+            }),
+            Err(engine::rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => {
+                eprintln!("[cleanup_preflight] 读取 id={id} 失败: {e}");
+                return Ok(Envelope::err(INTERNAL));
+            }
+        }
+    }
+
+    let probe = engine::execute::locking::ScanLockingProbe::new(
+        engine::execute::locking::LockingScanPolicy::preflight_default(),
+    );
+    // RM 查询是阻塞 FFI，放到 blocking 线程池，避免卡住 async runtime。
+    let resp = tauri::async_runtime::spawn_blocking(move || {
+        build_cleanup_preflight(
+            &canonical,
+            &entries,
+            |entry| {
+                let prefer_rm = !entry.stored_processes.is_empty();
+                probe.probe(&entry.path, entry.size_bytes, prefer_rm)
+            },
+            |process| {
+                engine::execute::locking::locking_process_refusal_reason(process)
+                    .map(str::to_string)
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("preflight blocking task failed: {e}"))?;
+    Ok(Envelope::ok(resp))
+}
+
+/// issue #59：`cleanup.closeLockingProcesses`：只关闭占用进程，不删除文件。
+///
+/// 两阶段执行：
+/// 1. 先只读枚举所有目标路径的占用进程并做护栏判定；任何受保护/未知进程或查询
+///    失败都让整批不关闭（mixed fail-closed）；
+/// 2. 全部可关时才逐个路径调用 `shutdown_locking_processes`（复用同一护栏、
+///    进度回调与自动重启开关）。任一路径关闭失败/被拒立即停止后续关闭。
+///
+/// 删除仍必须由前端重新调用 `cleanup_dry_run` 获取绑定当前集合的新 `dryRunToken`
+/// 后再走 `cleanup_execute`，本命令不提供任何绕过门禁的删除路径。
+#[tauri::command]
+pub async fn cleanup_close_locking_processes(
+    app: tauri::AppHandle,
+    item_ids: Vec<i64>,
+    paths: tauri::State<'_, AppPaths>,
+) -> Result<Envelope<engine::execute::locking::CloseLockingResp>, String> {
+    if item_ids.is_empty() {
+        return Ok(Envelope::err(engine::ipc::error_codes::DRYRUN_EMPTY));
+    }
+    let conn = engine::db::conn::open(&paths.data_root).map_err(|e| e.to_string())?;
+    let auto_restart = engine::prefs::get_auto_restart(&conn);
+    let restart_whitelist = engine::prefs::get_restart_whitelist(&conn);
+
+    let mut target_paths = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for id in canonical_item_ids(&item_ids) {
+        match conn.query_row("SELECT path FROM cleanup_item WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        }) {
+            Ok(path) => {
+                if seen_paths.insert(path.clone()) {
+                    target_paths.push(path);
+                }
+            }
+            Err(engine::rusqlite::Error::QueryReturnedNoRows) => {
+                eprintln!("[cleanup_close_locking_processes] id={id} not found, skipped");
+            }
+            Err(e) => {
+                eprintln!("[cleanup_close_locking_processes] 读取 id={id} 失败: {e}");
+                return Ok(Envelope::err(INTERNAL));
+            }
+        }
+    }
+    if target_paths.is_empty() {
+        return Ok(Envelope::ok(
+            engine::execute::locking::CloseLockingResp::default(),
+        ));
+    }
+
+    // 阶段 1：只读评估。任何受保护/未知进程或查询失败都让整批不进入 RmShutdown。
+    let checks = tauri::async_runtime::spawn_blocking(move || {
+        target_paths
+            .into_iter()
+            .map(|path| {
+                let result = engine::execute::locking::who_is_locking(&path);
+                if let Err(e) = &result {
+                    eprintln!("[cleanup_close_locking_processes] who_is_locking({path}) 失败: {e}");
+                }
+                (path, result)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("preflight blocking task failed: {e}"))?;
+
+    let plan = plan_close_locking_processes(&checks, |process| {
+        engine::execute::locking::locking_process_refusal_reason(process).map(str::to_string)
+    });
+    if plan.paths_to_shutdown.is_empty() {
+        return Ok(Envelope::ok(engine::execute::locking::CloseLockingResp {
+            closed: Vec::new(),
+            refused: plan.refused,
+            failed_paths: plan.failed_paths,
+        }));
+    }
+
+    let app_for_progress = app.clone();
+    let on_progress: engine::execute::locking::ProgressCallback =
+        std::sync::Arc::new(move |secs: u32| {
+            use tauri::Emitter;
+            let _ = app_for_progress.emit(
+                "shutdown://progress",
+                serde_json::json!({
+                    "elapsedSecs": secs,
+                    "expectedMaxSecs": 30,
+                }),
+            );
+        });
+
+    // 阶段 2：全部通过护栏后才请求关闭；任何异常立即停止后续路径。
+    let shutdown = tauri::async_runtime::spawn_blocking(move || {
+        let mut resp = engine::execute::locking::CloseLockingResp::default();
+        let mut seen_closed = HashSet::new();
+        let mut seen_refused = HashSet::new();
+        for path in plan.paths_to_shutdown {
+            match engine::execute::locking::shutdown_locking_processes(
+                &path,
+                auto_restart,
+                &restart_whitelist,
+                Some(on_progress.clone()),
+            ) {
+                Ok(outcome) => {
+                    for locker in outcome.closed {
+                        if seen_closed.insert(locker.pid) {
+                            resp.closed.push(locker);
+                        }
+                    }
+                    for refused in outcome.refused {
+                        if seen_refused.insert(refused.pid) {
+                            resp.refused.push(refused);
+                        }
+                    }
+                    if !resp.refused.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[cleanup_close_locking_processes] shutdown({path}) 失败: {e}");
+                    resp.failed_paths.push(path);
+                    break;
+                }
+            }
+        }
+        resp
+    })
+    .await
+    .map_err(|e| format!("shutdown task failed: {e}"))?;
+
+    Ok(Envelope::ok(shutdown))
 }
 
 /// 定位提权 exe（task-062）。`pub(crate)` 供 task-084 B1 的 auto_scan 复用。
@@ -3311,5 +3701,266 @@ mod registry_elevation_tests {
         assert_eq!(rows[2].1, "registry_delete");
         assert_eq!(rows[2].3, "denied");
         assert_eq!(rows[2].4.as_deref(), Some("L3 保护"));
+    }
+}
+
+/// issue #59：预检 / 跳过 / 关闭决策与 DryRun 凭证重绑定的确定性单测。
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use engine::execute::executor::DryRunManifestItem;
+    use engine::execute::locking::{LockingProcess, RefusedProcess};
+
+    fn lp(pid: u32, app_name: &str) -> LockingProcess {
+        LockingProcess {
+            pid,
+            app_name: app_name.to_string(),
+            service_name: None,
+        }
+    }
+
+    fn pentry(item_id: i64, path: &str, stored_processes: Vec<LockingProcess>) -> PreflightEntry {
+        PreflightEntry {
+            item_id,
+            path: path.to_string(),
+            size_bytes: 10,
+            stored_processes,
+        }
+    }
+
+    fn manifest(id: i64, path: &str) -> DryRunManifestItem {
+        DryRunManifestItem {
+            item_id: id,
+            path: path.to_string(),
+            size_bytes: 10,
+            risk_level: "L1".to_string(),
+            module_code: "temp".to_string(),
+            category: "user_temp".to_string(),
+        }
+    }
+
+    fn protect_explorer(process: &LockingProcess) -> Option<String> {
+        (process.pid == 4321).then(|| "protected process".to_string())
+    }
+
+    #[test]
+    fn preflight_separates_occupied_and_remaining_and_flags_all_occupied() {
+        let entries = vec![
+            pentry(1, r"C:\Temp\a.tmp", Vec::new()),
+            pentry(2, r"C:\Temp\b.tmp", vec![lp(1234, "notepad.exe")]),
+        ];
+        let resp = build_cleanup_preflight(&[2, 1], &entries, |_| None, |_| None);
+        assert_eq!(resp.total_items, 2);
+        assert_eq!(resp.occupied_item_ids, vec![2]);
+        assert_eq!(resp.remaining_item_ids, vec![1], "跳过时应只保留未占用项");
+        assert!(!resp.all_occupied);
+        assert_eq!(resp.occupied_items.len(), 1);
+        assert_eq!(resp.occupied_items[0].item_id, 2);
+        assert_eq!(resp.occupied_items[0].path, r"C:\Temp\b.tmp");
+        assert_eq!(
+            resp.occupied_items[0].processes,
+            vec![lp(1234, "notepad.exe")]
+        );
+
+        let all = build_cleanup_preflight(&[2], &entries[1..], |_| None, |_| None);
+        assert!(all.all_occupied, "全部被占用时必须明确标记并停止跳过");
+        assert!(all.remaining_item_ids.is_empty());
+        assert_eq!(all.occupied_item_ids, vec![2]);
+    }
+
+    #[test]
+    fn preflight_live_checker_overrides_stored_and_degrades_to_stored() {
+        let stored = vec![lp(100, "stored.exe")];
+        let entries = vec![
+            pentry(1, r"C:\Temp\a.tmp", stored.clone()),
+            pentry(2, r"C:\Temp\b.tmp", stored.clone()),
+            pentry(3, r"C:\Temp\c.tmp", Vec::new()),
+            pentry(4, r"C:\Temp\d.tmp", Vec::new()),
+        ];
+        let resp = build_cleanup_preflight(
+            &[1, 2, 3, 4],
+            &entries,
+            |entry| match entry.item_id {
+                1 => Some(Vec::new()),                  // 实时探测：已不再占用
+                2 => None,                              // 探测降级：回退扫描标记
+                3 => Some(vec![lp(777, "chrome.exe")]), // 实时发现新占用
+                _ => None,                              // 无旧标记且探测失败 -> 未占用
+            },
+            |_| None,
+        );
+        assert_eq!(resp.occupied_item_ids, vec![2, 3]);
+        assert_eq!(resp.remaining_item_ids, vec![1, 4]);
+        assert_eq!(resp.occupied_items[0].processes, stored);
+        assert_eq!(
+            resp.occupied_items[1].processes,
+            vec![lp(777, "chrome.exe")]
+        );
+    }
+
+    #[test]
+    fn preflight_reports_refused_processes_and_close_plan_is_mixed_fail_closed() {
+        let notepad = lp(1234, "notepad.exe");
+        let explorer = lp(4321, "explorer.exe");
+        let entries = vec![pentry(
+            1,
+            r"C:\Temp\locked.tmp",
+            vec![notepad.clone(), explorer.clone()],
+        )];
+        let resp = build_cleanup_preflight(&[1], &entries, |_| None, protect_explorer);
+        assert_eq!(resp.occupied_items.len(), 1);
+        assert_eq!(resp.occupied_items[0].refused.len(), 1);
+        assert_eq!(resp.occupied_items[0].refused[0].pid, 4321);
+        assert_eq!(
+            resp.refused_processes,
+            vec![RefusedProcess {
+                pid: 4321,
+                app_name: "explorer.exe".to_string(),
+                reason: "protected process".to_string(),
+            }]
+        );
+
+        let checks = vec![(
+            r"C:\Temp\locked.tmp".to_string(),
+            Ok(vec![notepad, explorer]),
+        )];
+        let plan = plan_close_locking_processes(&checks, protect_explorer);
+        assert!(
+            plan.paths_to_shutdown.is_empty(),
+            "同批存在受保护进程时必须整批不关（mixed fail-closed）"
+        );
+        assert_eq!(plan.refused.len(), 1);
+        assert_eq!(plan.refused[0].reason, "protected process");
+        assert!(plan.failed_paths.is_empty());
+    }
+
+    #[test]
+    fn close_plan_requires_every_path_checked_and_closable() {
+        let p1 = r"C:\Temp\a.tmp".to_string();
+        let p2 = r"C:\Temp\b.tmp".to_string();
+
+        let ok = plan_close_locking_processes(
+            &[
+                (p1.clone(), Ok(vec![lp(1, "notepad.exe")])),
+                (p2.clone(), Ok(Vec::new())),
+            ],
+            |_| None,
+        );
+        assert_eq!(ok.paths_to_shutdown, vec![p1.clone()]);
+        assert!(ok.refused.is_empty() && ok.failed_paths.is_empty());
+
+        let failed = plan_close_locking_processes(
+            &[
+                (p1.clone(), Ok(vec![lp(1, "notepad.exe")])),
+                (p2.clone(), Err("rm query failed".to_string())),
+            ],
+            |_| None,
+        );
+        assert!(
+            failed.paths_to_shutdown.is_empty(),
+            "任一路径查询失败都不得关闭其他路径"
+        );
+        assert_eq!(failed.failed_paths, vec![p2]);
+
+        let all_refused = plan_close_locking_processes(&[(p1, Ok(vec![lp(0, "System")]))], |p| {
+            (p.pid == 0).then(|| "system process".to_string())
+        });
+        assert!(all_refused.paths_to_shutdown.is_empty());
+        assert_eq!(all_refused.refused.len(), 1);
+        assert_eq!(all_refused.refused[0].reason, "system process");
+    }
+
+    #[test]
+    fn skip_or_close_requires_fresh_dry_run_token_rebinding() {
+        let entries = vec![
+            pentry(1, r"C:\Temp\a.tmp", Vec::new()),
+            pentry(2, r"C:\Temp\b.tmp", vec![lp(1234, "notepad.exe")]),
+        ];
+        let resp = build_cleanup_preflight(&[1, 2], &entries, |_| None, |_| None);
+        assert_eq!(resp.remaining_item_ids, vec![1]);
+
+        let mut gate = DryRunGate::default();
+        let full_snapshot = vec![manifest(1, r"C:\Temp\a.tmp"), manifest(2, r"C:\Temp\b.tmp")];
+        let old_token = issue_dry_run_ticket(&mut gate, &[1, 2], full_snapshot.clone(), 1_000);
+
+        // 跳过被占用项后集合从 {1,2} 变成 {1}：旧凭证必须被门禁拒绝。
+        assert_eq!(
+            check_dry_run_ticket(
+                &gate,
+                &old_token,
+                &resp.remaining_item_ids,
+                &full_snapshot,
+                1_001
+            ),
+            Err(DryRunTicketError::Mismatch),
+            "跳过占用项后不得复用旧集合的 dryRunToken"
+        );
+
+        // 前端必须对剩余集合重新调用 cleanup_dry_run → 签发新 token。
+        let remaining_snapshot = vec![manifest(1, r"C:\Temp\a.tmp")];
+        let new_token = issue_dry_run_ticket(
+            &mut gate,
+            &resp.remaining_item_ids,
+            remaining_snapshot.clone(),
+            1_001,
+        );
+        assert_ne!(new_token, old_token);
+        assert!(
+            claim_dry_run_ticket(
+                &mut gate,
+                &new_token,
+                &resp.remaining_item_ids,
+                &remaining_snapshot,
+                1_002
+            )
+            .is_ok(),
+            "重绑定后的新凭证应可执行剩余集合"
+        );
+        assert_eq!(
+            check_dry_run_ticket(
+                &gate,
+                &old_token,
+                &resp.remaining_item_ids,
+                &remaining_snapshot,
+                1_002
+            ),
+            Err(DryRunTicketError::Mismatch),
+            "旧凭证即使在新凭证签发后也不得用于新集合"
+        );
+
+        // 关闭占用进程后集合未变，但也重新走 DryRun 绑定新凭证（一次性、不可复用）。
+        let closed_token = issue_dry_run_ticket(&mut gate, &[2, 1], full_snapshot.clone(), 1_003);
+        assert!(
+            claim_dry_run_ticket(&mut gate, &closed_token, &[1, 2], &full_snapshot, 1_004).is_ok()
+        );
+    }
+
+    #[test]
+    fn preflight_and_close_responses_serialize_camel_case_contract() {
+        let entries = vec![
+            pentry(1, r"C:\Temp\a.tmp", vec![lp(1234, "notepad.exe")]),
+            pentry(2, r"C:\Temp\b.tmp", Vec::new()),
+        ];
+        let resp = build_cleanup_preflight(&[1, 2], &entries, |_| None, |_| None);
+        let value = serde_json::to_value(&resp).expect("预检响应应可序列化");
+        assert_eq!(value["totalItems"], 2);
+        assert_eq!(value["occupiedItems"][0]["itemId"], 1);
+        assert_eq!(
+            value["occupiedItems"][0]["processes"][0]["appName"],
+            "notepad.exe"
+        );
+        assert_eq!(value["occupiedItemIds"][0], 1);
+        assert_eq!(value["remainingItemIds"][0], 2);
+        assert_eq!(value["allOccupied"], false);
+        assert!(value["refusedProcesses"].is_array());
+
+        let close = engine::execute::locking::CloseLockingResp {
+            closed: vec![lp(1234, "notepad.exe")],
+            refused: Vec::new(),
+            failed_paths: vec![r"C:\Temp\b.tmp".to_string()],
+        };
+        let value = serde_json::to_value(&close).expect("关闭响应应可序列化");
+        assert_eq!(value["closed"][0]["appName"], "notepad.exe");
+        assert!(value["refused"].is_array());
+        assert_eq!(value["failedPaths"][0], r"C:\Temp\b.tmp");
     }
 }
