@@ -12,6 +12,7 @@
 
 ### 新增
 
+- **扫描阶段占用标记与清理前预检**（#59）：扫描阶段通过「快速独占句柄预筛 + 有数量/耗时上限的 Restart Manager 复核」识别被占用清理项，将占用进程写入既有 `cleanup_item.occupied_by` 列并在 `PendingItem.occupiedBy` 与 Items 表格中展示占用标识与进程；清理前新增 `cleanup_preflight` 预检，列出被占用清单及受保护进程拒绝原因，提供「关闭占用进程并继续」「跳过被占用项」「取消」三选一；关闭仅复用既有 `shutdown_locking_processes` 护栏、进度与自动重启机制且不删除文件，受保护/未知进程继续按 mixed fail-closed 整批不关；跳过或关闭后强制重新 `cleanup_dry_run` 绑定新 `dryRunToken` 再走 `cleanup_execute`，不绕过 #53 门禁，非 Windows/查询失败/预算耗尽静默降级。
 - **还原点开关、统一触发与保留最新策略**（#58）：Settings 新增「清理前自动创建系统还原点」开关（默认开启，持久化于 `prefs.auto_create_restore_point`，旧配置缺字段按开启处理；关闭需二次确认并展示风险提示，变更写 `restore_point_toggle` 审计）；清理路径统一由 `engine::restore::decide_restore_point` 判定，覆盖含 L2+ 风险项的清理、注册表 Run 值删除、WinSxS 清理与后台自动清理；成功创建后结果与 `cleanup_task.restore_point_name` 记录并展示还原点名称/序号，失败时保留 2007 二次确认降级路径（确认后带 `skipRestorePoint` 继续并明确标注未创建）；实现「至少保留最新一个、禁止批量删除全部」的校验与可注入 deleter 的执行函数，只剩一个、选中全部、选中最新、未知或重复序号均拒绝且不调用 deleter，错误文案可直接展示。
 - **可分别关闭应用与规则库自动更新检查**（#57）：两个检查开关默认关闭并通过 prefs 持久化；手动检查仍可用。
 
